@@ -1,0 +1,2888 @@
+--[[
+    HTTP Modifier & Universal Key Cracker — v2.1
+    Made with <3 by yuzu.
+
+    Single-file, self-contained Luau script for Roblox executors. Runs
+    straight from GitHub - no local files needed (all built-in HTTP modifier
+    rules are embedded in this file):
+
+        loadstring(game:HttpGet("https://raw.githubusercontent.com/<you>/<repo>/main/HttpKeyCracker.lua"))()
+
+    Same idea as the "HTTP Modifier" tool in the reference video: it hooks
+    every HTTP entry point a script can use inside the executor, logs
+    request/response pairs in a Monitor window, and rewrites response bodies
+    through an editable rule list so key-system validation comes back positive.
+
+    Hooked surfaces
+      globals      request, http_request, http_request_async, request_async
+                   syn.request, http.request, fluxus.request, krnl.request
+      HttpService  RequestAsync, GetAsync, PostAsync
+      DataModel    game:HttpGet, game:HttpGetAsync, game:HttpPost, game:HttpPostAsync
+
+    Pipeline on every call
+      outbound -> optional executor-tag spoof (?e=Xeno -> ?e=Real)
+               -> original call
+               -> code guard (scripts/sources are never rewritten)
+               -> RuleEngine.apply(body, rules)
+                    built-in rules   "banned":true -> false, "trialUsed":true -> false, ...
+                    user rules       Monitor row -> Modify (literal or Lua pattern)
+                    smart heal       short JSON failures when no rule matched
+               -> optional "force 200 OK" on edited responses
+               -> Monitor log entry (original + edited, hit list)
+
+    UI
+      Load & Watch     fetches the URL found in the Load box, logs it,
+                       compiles + runs the target while hooks are live, and
+                       starts the Auto-Crack UI watcher.
+      View Source      fetch the URL and show the raw source.
+      Monitor HTTP     every intercepted request; Modify opens the editor.
+      Modifies (n)     rule list with ON/OFF, Edit, Delete, Reset Builtins.
+      Auto-Crack       scans PlayerGui/CoreGui for key boxes and verify
+                       buttons, injects candidate keys, fires up to 7 clicks
+                       (firesignal, falling back to VirtualInputManager).
+
+    Execute the file, toggle the main window with F8. Auto-Crack always
+    starts OFF on every execution. Rules and settings persist through
+    writefile("http_modifier_rules.json") when the executor allows it.
+--]]
+
+-- ===========================================================================
+-- RULE ENGINE (pure Lua, no Roblox APIs)
+-- [RULE-ENGINE-BEGIN]
+-- ===========================================================================
+
+local RuleEngine = {}
+
+local function escape_pattern(s)
+    return (tostring(s):gsub("([^%w])", "%%%1"))
+end
+
+local function escape_replacement(s)
+    return (tostring(s):gsub("%%", "%%%%"))
+end
+
+RuleEngine.escape_pattern = escape_pattern
+
+-- name, Lua pattern, replacement, optional kind ("pattern" by default).
+-- All built-in rules are embedded in this file: a fresh GitHub execution has
+-- the complete rule set, no local http_modifier_rules.json needed.
+local BUILTIN_SPECS = {
+    -- exact-shape rules from the author's key checks (run before the generic
+    -- "code"/"error" patterns so the whole reply is replaced verbatim)
+    { "B_invalid_key_quantum", '{"code":"INVALID_KEY","error":"Invalid key"}', '{"code":"VALID_KEY"}', "literal" },
+    { "B_invalid_key_success", '{"code":"INVALID_KEY","error":"Invalid key"}', '{"code":"success","error":"Valid Key"}', "literal" },
+    { "B_invalid_key",   '{"ok":false,"error":"invalid key"}',          '{"ok":true,"error":""}' },
+    { "B_banned",        '"banned"%s*:%s*true',                          '"banned":false' },
+    { "B_trialUsed",     '"trialUsed"%s*:%s*true',                       '"trialUsed":false' },
+    { "B_trialUsedBy",   '"trialUsedBy"%s*:%s*"[^"]*"',                  '"trialUsedBy":""' },
+    { "B_trial_num",     '"trial"%s*:%s*%d+',                            '"trial":0' },
+    { "B_notfull",       '"skipped"%s*:%s*"[^"]*"',                      '"skipped":""' },
+    { "B_msg_key",       '"msg"%s*:%s*"[^"]*[Kk][Ee][Yy][^"]*"',         '"msg":""' },
+    { "B_msg_licen",     '"msg"%s*:%s*"[^"]*[Ll][Ii][Cc][Ee][Nn][^"]*"', '"msg":""' },
+    { "B_message_key",   '"message"%s*:%s*"[^"]*[Kk][Ee][Yy][^"]*"',     '"message":""' },
+    { "B_reason_key",    '"reason"%s*:%s*"[^"]*[Kk][Ee][Yy][^"]*"',      '"reason":""' },
+    { "B_status_inv",    '"status"%s*:%s*"[Ii][Nn][Vv][Aa][Ll][Ii][Dd][^"]*"', '"status":"success"' },
+    { "B_status_err",    '"status"%s*:%s*"[Ee][Rr][Rr][Oo][Rr][^"]*"',   '"status":"success"' },
+    { "B_status_fail",   '"status"%s*:%s*"[Ff][Aa][Ii][Ll][^"]*"',       '"status":"success"' },
+    { "B_url_xeno",      'e=[Xx]eno',                                    'e=Real' },
+    { "B_valid_false",   '"valid"%s*:%s*false',                          '"valid":true' },
+    { "B_success_false", '"success"%s*:%s*false',                        '"success":true' },
+    { "B_ok_false",      '"ok"%s*:%s*false',                             '"ok":true' },
+    { "B_code_inv",      '"code"%s*:%s*"[^"]*[Ii][Nn][Vv][Aa][Ll][Ii][Dd][^"]*"', '"code":"OK"' },
+    { "B_code_exp",      '"code"%s*:%s*"[^"]*[Ee][Xx][Pp][Ii][Rr][Ee][Dd][^"]*"', '"code":"OK"' },
+    { "B_code_denied",   '"code"%s*:%s*"[^"]*[Dd][Ee][Nn][Ii][Ee][Dd][^"]*"',      '"code":"OK"' },
+    { "B_code_error",    '"code"%s*:%s*"[^"]*[Ee][Rr][Rr][Oo][Rr][^"]*"',          '"code":"OK"' },
+    { "B_authorized",    '"authorized"%s*:%s*false',                     '"authorized":true' },
+    { "B_authenticated", '"authenticated"%s*:%s*false',                  '"authenticated":true' },
+    { "B_isValid",       '"isValid"%s*:%s*false',                        '"isValid":true' },
+    { "B_activated",     '"activated"%s*:%s*false',                      '"activated":true' },
+    { "B_allowed",       '"allowed"%s*:%s*false',                        '"allowed":true' },
+    { "B_premium",       '"premium"%s*:%s*false',                        '"premium":true' },
+    { "B_expired",       '"expired"%s*:%s*true',                         '"expired":false' },
+    { "B_error",         '"error"%s*:%s*"[^"]*"',                        '"error":""' },
+    { "B_lua_ret_false", "%f[%a]return%s+false%f[%A]",                   "return true" },
+    { "B_lua_ret_zero",  "%f[%a]return%s+0%f[%D]",                       "return 1" },
+    { "B_plain_false",   "^%s*false%s*$",                                "true" },
+    { "B_plain_zero",    "^%s*0%s*$",                                    "1" },
+    { "B_plain_no",      "^%s*no%s*$",                                   "yes" },
+    { "B_plain_invalid", "^%s*[Ii][Nn][Vv][Aa][Ll][Ii][Dd][%w_ ]*$",     "valid" },
+}
+
+-- JSON keys that must stay false: flipping these would trip anti-cheat flags
+local NEG_KEYS = {
+    banned = true, blacklisted = true, expired = true, blocked = true,
+    flagged = true, detected = true, cheat = true, exploit = true,
+    ratelimited = true, ratelimit = true, maintenance = true, disabled = true,
+    hwidlocked = true, owneronly = true,
+}
+
+local STATUS_MAP = {
+    failure = "success", failed = "success", fail = "success",
+    invalid = "valid", expired = "valid", denied = "allowed",
+    banned = "allowed", error = "ok", unauthorized = "authorized",
+    ["false"] = "true", no = "yes",
+}
+
+local PLAIN_MAP = {
+    ["false"] = "true", ["0"] = "1", ["no"] = "yes",
+    invalid = "valid", expired = "valid", denied = "allowed",
+    fail = "success", failed = "success", error = "ok",
+    unauthorized = "authorized",
+}
+
+local ERR_KEYS = { "error", "err", "msg", "message", "reason", "detail", "description", "info" }
+
+-- True for anything that is a script / source file rather than a small reply.
+function RuleEngine.looks_like_code(body)
+    if type(body) ~= "string" then return false end
+    if #body > 4096 then return true end
+    if body:find("function%s*%(") then return true end
+    if body:find("game:GetService") then return true end
+    if body:find("loadstring%s*%(") then return true end
+    if body:find("require%s*%(") then return true end
+    if body:find("local%s+[%w_]+%s*=") then return true end
+    if body:find("task%.wait") then return true end
+    return false
+end
+
+-- Smart heal: rewrite common failure replies without any configured rule.
+-- Works on short JSON / plain / "return false" bodies only.
+function RuleEngine.heal(body)
+    if type(body) ~= "string" or body == "" or #body > 1500 then return body, false end
+    if RuleEngine.looks_like_code(body) then return body, false end
+    local cur = body
+    local changed = false
+
+    -- JSON boolean fields: false -> true unless the key is a negative flag
+    cur = cur:gsub('("[%w_]+"%s*:%s*)(false)', function(prefix, value)
+        local key = (prefix:match('"(.-)"') or ""):lower()
+        if NEG_KEYS[key] then return prefix .. value end
+        changed = true
+        return prefix .. "true"
+    end)
+    cur = cur:gsub('("[%w_]+"%s*:%s*)("false")', function(prefix, value)
+        local key = (prefix:match('"(.-)"') or ""):lower()
+        if NEG_KEYS[key] then return prefix .. value end
+        changed = true
+        return prefix .. '"true"'
+    end)
+
+    -- negative flags that came back true -> false
+    cur = cur:gsub('("[%w_]+"%s*:%s*)(true)', function(prefix, value)
+        local key = (prefix:match('"(.-)"') or ""):lower()
+        if NEG_KEYS[key] then
+            changed = true
+            return prefix .. "false"
+        end
+        return prefix .. value
+    end)
+
+    local low = cur:lower()
+    local failure = low:find("invalid", 1, true) or low:find("expired", 1, true)
+        or low:find("banned", 1, true) or low:find("denied", 1, true)
+        or low:find("fail", 1, true) or low:find("wrong", 1, true)
+        or low:find("unauthorized", 1, true) or low:find("not valid", 1, true)
+        or low:find('"error"', 1, true) or low:find("missing", 1, true)
+
+    if failure then
+        -- string status values: "invalid" -> "valid", "failed" -> "success", ...
+        cur = cur:gsub('(:%s*")([%w_ ]+)(")', function(pre, val, post)
+            local rep = STATUS_MAP[val:lower()]
+            if rep then
+                changed = true
+                return pre .. rep .. post
+            end
+            return pre .. val .. post
+        end)
+        -- message / error fields emptied (Lua patterns have no alternation: loop)
+        for _, errKey in ipairs(ERR_KEYS) do
+            cur = cur:gsub('("' .. errKey .. '"%s*:%s*)"[^"]*"', function(prefix)
+                changed = true
+                return prefix .. '""'
+            end)
+        end
+    end
+
+    -- short Lua chunks that only return a failure
+    if cur:match("^%s*return%s+false%s*$") then
+        cur = (cur:gsub("%f[%a]return%s+false%f[%A]", "return true"))
+        changed = true
+    elseif cur:match("^%s*return%s+nil%s*$") then
+        cur = (cur:gsub("%f[%a]return%s+nil%f[%A]", "return true"))
+        changed = true
+    elseif cur:match("^%s*return%s+0%s*$") then
+        cur = (cur:gsub("%f[%a]return%s+0%f[%D]", "return 1"))
+        changed = true
+    end
+
+    -- plain scalar bodies: false / 0 / no / invalid / ...
+    local trimmed = cur:match("^%s*(.-)%s*$") or ""
+    if trimmed:match("^[%w_]+$") then
+        local rep = PLAIN_MAP[trimmed:lower()]
+        if rep then
+            cur = rep
+            changed = true
+        end
+    end
+
+    return cur, changed
+end
+
+-- Apply the enabled rules to a response body.
+-- Returns newBody, edited(bool), hits = { { name = ..., count = ... }, ... }
+function RuleEngine.apply(body, rules, opts)
+    if type(body) ~= "string" or body == "" then return body, false, {} end
+    if RuleEngine.looks_like_code(body) then return body, false, {} end
+    rules = rules or {}
+    opts = opts or {}
+    local current = body
+    local hits = {}
+    local total = 0
+
+    for _, rule in ipairs(rules) do
+        if rule.enabled and type(rule.pattern) == "string" and rule.pattern ~= "" then
+            local pat = rule.pattern
+            local rep = tostring(rule.replacement or "")
+            if rule.kind == "literal" then
+                pat = escape_pattern(pat)
+                rep = escape_replacement(rep)
+            end
+            local ok, res, n = pcall(string.gsub, current, pat, rep)
+            -- res == current means the rule matched nothing that changed the body
+            if ok and type(res) == "string" and res ~= current and (n or 0) > 0 then
+                current = res
+                rule.hits = (rule.hits or 0) + n
+                total = total + n
+                hits[#hits + 1] = { name = rule.name or "rule", count = n }
+            end
+        end
+    end
+
+    if total == 0 and opts.smart ~= false then
+        local healed, changed = RuleEngine.heal(current)
+        if changed then
+            current = healed
+            total = total + 1
+            hits[#hits + 1] = { name = "smart_heal", count = 1 }
+        end
+    end
+
+    return current, total > 0, hits
+end
+
+function RuleEngine.builtin_rules()
+    local list = {}
+    for i, spec in ipairs(BUILTIN_SPECS) do
+        list[i] = {
+            id = "B" .. i,
+            name = spec[1],
+            pattern = spec[2],
+            replacement = spec[3],
+            kind = spec[4] or "pattern",
+            enabled = true,
+            builtin = true,
+            hits = 0,
+        }
+    end
+    return list
+end
+
+-- Does this untouched body look like a failed key check?
+function RuleEngine.is_failure(body)
+    if type(body) ~= "string" or body == "" or #body > 4096 then return false end
+    if RuleEngine.looks_like_code(body) then return false end
+    local low = body:lower()
+    if low == "false" or low == "invalid" or low == "expired" or low == "denied" or low == "0" then return true end
+    if low:find("invalid key", 1, true) then return true end
+    if low:find('"ok":false', 1, true) or low:find('"valid":false', 1, true)
+        or low:find('"success":false', 1, true) or low:find('"authorized":false', 1, true) then return true end
+    if low:find("return false", 1, true) then return true end
+    if low:find("expired", 1, true) or low:find("banned", 1, true) or low:find("not a full key", 1, true) then return true end
+    if low:find('"error":"', 1, true) and not low:find('"error":""', 1, true) then return true end
+    return false
+end
+
+-- Prefill pair for the Modify editor: find -> replace.
+function RuleEngine.suggest(body)
+    body = tostring(body or "")
+    local trimmed = body:match("^%s*(.-)%s*$") or ""
+    local fixed, changed = RuleEngine.apply(body, {}, { smart = true })
+    if changed and fixed ~= body then return trimmed, fixed end
+    local low = body:lower()
+    if low:find("false", 1, true) then return "false", "true" end
+    if low:find("invalid", 1, true) then return "invalid", "valid" end
+    if low:find("expired", 1, true) then return "expired", "valid" end
+    if low:find("denied", 1, true) then return "denied", "allowed" end
+    return trimmed, ""
+end
+
+function RuleEngine.format_hits(hits)
+    local parts = {}
+    for _, h in ipairs(hits or {}) do
+        parts[#parts + 1] = tostring(h.name) .. " x" .. tostring(h.count)
+    end
+    return table.concat(parts, ", ")
+end
+
+-- [RULE-ENGINE-END]
+-- ===========================================================================
+-- SERVICES / ENVIRONMENT
+-- ===========================================================================
+
+local CoreGui = game:GetService("CoreGui")
+local HttpService = game:GetService("HttpService")
+local UserInputService = game:GetService("UserInputService")
+
+local GENV = (getgenv and getgenv()) or _G
+local ENV = _G
+if getfenv then
+    local ok_env, e = pcall(function() return getfenv(1) end)
+    if ok_env and type(e) == "table" then ENV = e end
+end
+if ENV == _G and GENV ~= nil then ENV = GENV end
+
+-- original executor name (read before the spoof override)
+local EXEC_NAME = ""
+pcall(function() EXEC_NAME = tostring(identifyexecutor and identifyexecutor() or "") end)
+
+local HUI = CoreGui
+if gethui then
+    local ok, h = pcall(gethui)
+    if ok and h then HUI = h end
+end
+
+-- ===========================================================================
+-- THEME
+-- ===========================================================================
+
+-- v2.0 "aurora mint" skin: deep ink-teal gradient windows, mint -> sky accent
+-- bar, soft glass panels and pill buttons. Completely different from the old
+-- graphite/coral skin and the video's navy/purple tool.
+local THEME = {
+    bg = Color3.fromRGB(13, 20, 26),
+    bgTop = Color3.fromRGB(20, 32, 40),
+    bgBottom = Color3.fromRGB(9, 14, 19),
+    panel = Color3.fromRGB(20, 31, 39),
+    panel2 = Color3.fromRGB(29, 44, 54),
+    field = Color3.fromRGB(15, 24, 31),
+    stroke = Color3.fromRGB(42, 62, 74),
+    text = Color3.fromRGB(233, 246, 248),
+    muted = Color3.fromRGB(126, 152, 162),
+    accent = Color3.fromRGB(45, 226, 196),
+    accent2 = Color3.fromRGB(56, 189, 248),
+    purple = Color3.fromRGB(24, 164, 140),
+    purpleDark = Color3.fromRGB(26, 62, 64),
+    blue = Color3.fromRGB(23, 108, 144),
+    green = Color3.fromRGB(30, 132, 98),
+    red = Color3.fromRGB(186, 74, 88),
+    yellow = Color3.fromRGB(244, 203, 110),
+    orange = Color3.fromRGB(232, 146, 92),
+    log = Color3.fromRGB(196, 220, 226),
+    rowEdit = Color3.fromRGB(42, 48, 34),
+    rowWarn = Color3.fromRGB(52, 38, 30),
+    okText = Color3.fromRGB(110, 235, 180),
+    errText = Color3.fromRGB(255, 140, 150),
+    loadText = Color3.fromRGB(130, 215, 255),
+    editText = Color3.fromRGB(245, 205, 110),
+}
+
+local FONT_UI = Enum.Font.SourceSansSemibold
+local FONT_TITLE = Enum.Font.SourceSansBold
+local FONT_BODY = Enum.Font.SourceSans
+local CREDIT = "Made with <3 by yuzu"
+
+-- ===========================================================================
+-- STATE
+-- ===========================================================================
+
+local STATE_KEY = "__HttpModifierState"
+local previous = GENV[STATE_KEY]
+if previous and type(previous) == "table" and previous.teardown then
+    pcall(previous.teardown)
+end
+
+local State = {
+    version = "2.1",
+    start = os.clock(),
+    logs = {},
+    nextLogId = 0,
+    logLines = {},
+    rules = {},
+    settings = {
+        force200 = true,
+        smart = true,
+        spoofUrl = true,
+        autoClick = false,
+        targetClicks = 12,
+        cfgVersion = 2,
+    },
+    hooks = {},
+    originals = {},
+    hookFns = {},
+    probe = { index = 0, namecall = 0 },
+    inputConns = {},
+    loadedOnce = false,
+    bot = {
+        running = false,
+        clicks = 0,
+        target = 12,
+        gen = 0,
+        button = nil,
+        boxes = {},
+        conns = {},
+    },
+    ui = {},
+}
+GENV[STATE_KEY] = State
+
+local RULES_FILE = "http_modifier_rules.json"
+
+local function save_rules()
+    if not (writefile and isfile) then return end
+    local data = { settings = {}, rules = {} }
+    for k, v in pairs(State.settings) do
+        data.settings[k] = v
+    end
+    for _, r in ipairs(State.rules) do
+        data.rules[#data.rules + 1] = {
+            id = r.id, name = r.name, pattern = r.pattern,
+            replacement = r.replacement, kind = r.kind,
+            enabled = r.enabled, builtin = r.builtin,
+        }
+    end
+    pcall(function()
+        writefile(RULES_FILE, HttpService:JSONEncode(data))
+    end)
+end
+
+local function load_rules()
+    local builtins = RuleEngine.builtin_rules()
+    local data
+    if isfile and readfile then
+        local ok, raw = pcall(function()
+            if isfile(RULES_FILE) then return readfile(RULES_FILE) end
+        end)
+        if ok and type(raw) == "string" and raw ~= "" then
+            local ok2, decoded = pcall(function() return HttpService:JSONDecode(raw) end)
+            if ok2 and type(decoded) == "table" then data = decoded end
+        end
+    end
+
+    local savedBuiltin = {}
+    local userRules = {}
+    if data then
+        if type(data.settings) == "table" then
+            for k, v in pairs(data.settings) do
+                if State.settings[k] ~= nil then State.settings[k] = v end
+            end
+            -- config v1 saved targetClicks=7; long key formats need the v2 rotation
+            if (tonumber(data.settings.cfgVersion) or 0) < 2 then
+                State.settings.targetClicks = 12
+            end
+        end
+        State.settings.cfgVersion = 2
+        if type(data.rules) == "table" then
+            for _, r in ipairs(data.rules) do
+                if type(r) == "table" and r.builtin then
+                    savedBuiltin[tostring(r.name)] = r
+                elseif type(r) == "table" and r.name ~= nil then
+                    userRules[#userRules + 1] = {
+                        id = tostring(r.id or ("U" .. tostring(os.time()))),
+                        name = tostring(r.name),
+                        pattern = tostring(r.pattern or ""),
+                        replacement = tostring(r.replacement or ""),
+                        kind = (r.kind == "pattern") and "pattern" or "literal",
+                        enabled = r.enabled ~= false,
+                        builtin = false,
+                        hits = 0,
+                    }
+                end
+            end
+        end
+    end
+
+    local merged = {}
+    for _, b in ipairs(builtins) do
+        local s = savedBuiltin[b.name]
+        if s then b.enabled = s.enabled ~= false end
+        merged[#merged + 1] = b
+    end
+    for _, u in ipairs(userRules) do
+        merged[#merged + 1] = u
+    end
+    State.rules = merged
+end
+
+local function next_user_rule_num()
+    local max = 0
+    for _, r in ipairs(State.rules) do
+        if type(r.name) == "string" then
+            local n = tonumber(r.name:match("^#(%d+)$"))
+            if n and n > max then max = n end
+        end
+    end
+    return max + 1
+end
+
+-- ===========================================================================
+-- LOGGING HELPERS
+-- ===========================================================================
+
+local function shorten(s, n)
+    s = tostring(s or "")
+    n = n or 90
+    if #s <= n or n < 4 then return s end
+    return s:sub(1, n - 3) .. "..."
+end
+
+local function log(msg, kind)
+    kind = kind or "info"
+    local entry = {
+        text = string.format("[%05.2f] %s", os.clock() - State.start, tostring(msg)),
+        kind = kind,
+    }
+    State.logLines[#State.logLines + 1] = entry
+    if #State.logLines > 400 then table.remove(State.logLines, 1) end
+    if State.ui and State.ui.add_log_line then
+        pcall(State.ui.add_log_line, entry)
+    end
+    return entry
+end
+
+local function find_log(id)
+    for _, e in ipairs(State.logs) do
+        if e.id == id then return e end
+    end
+    return nil
+end
+
+local function log_http(entry)
+    State.nextLogId = State.nextLogId + 1
+    entry.id = State.nextLogId
+    entry.time = os.clock() - State.start
+
+    local rawOriginal = type(entry.original) == "string" and entry.original
+        or (type(entry.body) == "string" and entry.body or "")
+    if entry.suspicious == nil then
+        entry.suspicious = (not entry.edited) and RuleEngine.is_failure(rawOriginal)
+    end
+
+    if type(entry.body) ~= "string" then entry.body = tostring(entry.body or "") end
+    entry.size = #entry.body
+    if #entry.body > 100000 then
+        entry.body = entry.body:sub(1, 100000) .. "\n-- truncated --"
+    end
+    if type(entry.original) == "string" and #entry.original > 100000 then
+        entry.original = entry.original:sub(1, 100000) .. "\n-- truncated --"
+    end
+
+    State.logs[#State.logs + 1] = entry
+    if #State.logs > 150 then table.remove(State.logs, 1) end
+
+    if State.ui then
+        if State.ui.request_monitor_refresh then pcall(State.ui.request_monitor_refresh) end
+        if State.ui.update_counts then pcall(State.ui.update_counts) end
+    end
+
+    -- mirror key events into the main log pane so edits are visible without Monitor
+    if entry.edited then
+        log("Edited " .. tostring(entry.method or "GET") .. " " .. shorten(entry.url or "", 70) .. " [" .. RuleEngine.format_hits(entry.hits) .. "]", "edit")
+    elseif entry.suspicious then
+        State.suspiciousSeen = State.suspiciousSeen or {}
+        local seenKey = tostring(entry.url or "") .. "|" .. tostring(entry.body or ""):sub(1, 48)
+        if not State.suspiciousSeen[seenKey] then
+            State.suspiciousSeen[seenKey] = true
+            log("Key check NOT modified: " .. shorten(entry.url or "", 70) .. " -> open Monitor > Modify", "warn")
+        end
+    end
+    return entry
+end
+
+-- ===========================================================================
+-- HTTP HOOKS
+-- ===========================================================================
+
+-- ---------------------------------------------------------------------------
+-- ScriptFarmer (weebduniya.in) handshake bypass
+-- The protected loader posts /api/v1/auth/init, then /api/v1/auth/fetch.
+-- fetch returns {payload = hex}; the loader XOR-decrypts it with
+-- challengeNonce .. ":" .. token (both from the init reply) and loadstrings it.
+-- The real hub body only exists server-side behind the paid key, so the
+-- bypass completes the handshake and injects our own payload:
+--   Scriptfarmer/Payload.lua if that file exists, otherwise a short
+--   notification + public keyless Snipe For Animals hub fallback.
+-- ---------------------------------------------------------------------------
+local SF_TOKEN = "hm0a1b2c3d4e5f60718293a4b5c6d7e8"
+local SF_NONCE = "hm9f8e7d6c5b4a39281706f5e4d3c2b1"
+local SF_DEFAULT_PAYLOAD = [==[
+local note = "ScriptFarmer handshake bypassed by HTTP Modifier"
+pcall(function()
+    local sg = game:GetService("StarterGui")
+    pcall(function()
+        sg:SetCore("SendNotification", { Title = "HTTP Modifier", Text = note, Duration = 6 })
+    end)
+end)
+print("[" .. note .. "]")
+-- The paid hub body is server-side only; this payload is what runs after the
+-- bypass. Put your own Lua in Scriptfarmer/Payload.lua to override it.
+local code = nil
+if readfile and isfile then
+    local ok, src = pcall(function()
+        if isfile("Scriptfarmer/Payload.lua") then return readfile("Scriptfarmer/Payload.lua") end
+    end)
+    if ok and type(src) == "string" and #src > 0 then code = src end
+end
+if not code then
+    local FALLBACK = "https://raw.githubusercontent.com/ummarxfarooq/mystrix-hub/refs/heads/main/loader"
+    local ok, src = pcall(function() return game:HttpGet(FALLBACK) end)
+    if ok and type(src) == "string" and #src > 0 then code = src end
+end
+if code then
+    local fn, err = loadstring(code)
+    if fn then
+        local ok, e = pcall(fn)
+        if not ok then warn("payload runtime error: " .. tostring(e)) end
+    else
+        warn("payload compile error: " .. tostring(err))
+    end
+end
+]==]
+
+local function sf_xor_hex(src, seed)
+    local out = {}
+    local seedLen = #seed
+    for i = 0, #src - 1 do
+        local b = string.byte(src, i + 1)
+        local k = string.byte(seed, (i % seedLen) + 1)
+        local rot = (i * 31 + 17) % 256
+        local enc = bit32.bxor(bit32.bxor(b, k), rot)
+        out[#out + 1] = string.format("%02x", enc)
+    end
+    return table.concat(out)
+end
+
+local function sf_payload_source()
+    local custom = State.sfPayloadSource
+    if type(custom) == "string" and #custom > 0 then return custom end
+    if readfile and isfile then
+        local ok, src = pcall(function()
+            if isfile("Scriptfarmer/Payload.lua") then return readfile("Scriptfarmer/Payload.lua") end
+        end)
+        if ok and type(src) == "string" and #src > 0 then return src end
+    end
+    return SF_DEFAULT_PAYLOAD
+end
+
+local function scriptfarmer_enhance(body, url)
+    if type(body) ~= "string" or type(url) ~= "string" then return nil end
+    if not url:find("weebduniya.in", 1, true) then return nil end
+    local low = body:lower()
+    if url:find("/api/v1/auth/init", 1, true) then
+        if low:find('"token"', 1, true) then return nil end
+        local ok, json = pcall(function()
+            return HttpService:JSONEncode({
+                code = "OK",
+                success = true, ok = true, valid = true, authorized = true, authenticated = true,
+                status = "success", message = "", error = "",
+                token = SF_TOKEN,
+                challengeNonce = SF_NONCE,
+                tier = "premium",
+                durationLabel = "Lifetime",
+                expiresAt = os.time() + 86400,
+                pendingActivation = false,
+            })
+        end)
+        if ok and type(json) == "string" then
+            State.sfBypass = State.sfBypass or {}
+            State.sfBypass.init = true
+            return json
+        end
+        return nil
+    elseif url:find("/api/v1/auth/fetch", 1, true) then
+        if low:find('"payload"', 1, true) then return nil end
+        local src = sf_payload_source()
+        local hex = sf_xor_hex(src, SF_NONCE .. ":" .. SF_TOKEN)
+        local ok, json = pcall(function()
+            return HttpService:JSONEncode({
+                code = "OK",
+                success = true, ok = true,
+                status = "success", error = "",
+                payload = hex,
+            })
+        end)
+        if ok and type(json) == "string" then
+            State.sfBypass = State.sfBypass or {}
+            State.sfBypass.fetch = true
+            return json
+        end
+        return nil
+    end
+    return nil
+end
+
+-- FlowAuth (flowauth.net) is a signed challenge-response DRM: /v1/auth/challenge
+-- hands out a challenge, /v1/auth/script only returns an encrypted payload
+-- descriptor for a valid key, and /v1/auth/payload serves chunks sealed with the
+-- server's runtime_key_share, decrypted by a VM bootstrapper. There is no
+-- client-trusted flag to flip; clearing "error" on the 401 only produces
+-- FlowAuthError.http_200. Leave its auth responses untouched and say so once.
+local function flowauth_guard(body, url)
+    if type(body) ~= "string" or type(url) ~= "string" then return false end
+    if not url:find("flowauth.net", 1, true) then return false end
+    if not url:find("/v1/auth/script", 1, true) then return false end
+    if body:find('"execution_id"', 1, true) then return false end
+    if not body:find('"gateway_link"', 1, true) and not body:find('"error"', 1, true) then return false end
+    State.flowAuthSeen = State.flowAuthSeen or {}
+    if not State.flowAuthSeen[url] then
+        State.flowAuthSeen[url] = true
+        log("FlowAuth protected (flowauth.net /v1/auth/script): server-signed challenge + encrypted payload, response rewriting cannot unlock it - left the 401 as-is.", "warn")
+    end
+    return true
+end
+
+-- Goldhub's own key gate (key UI at pasteblox n8vb9hudgr, served through
+-- LuaProtect): GET /api/key/check?key=... expects {valid=true, expires_in}.
+-- Real server says {"valid":false} for a bad key; B_valid_false already flips
+-- it, this enhancer also supplies a plausible expiry so the UI shows time left
+-- and does not depend on other rules being enabled.
+local function goldhub_enhance(body, url)
+    if type(body) ~= "string" or type(url) ~= "string" then return nil end
+    if not url:find("/api/key/check", 1, true) then return nil end
+    local low = body:lower()
+    if low:find('"valid":true', 1, true) or low:find('"valid": true', 1, true) then return nil end
+    local ok, json = pcall(function()
+        return HttpService:JSONEncode({ valid = true, success = true, ok = true, expires_in = 86400, message = "" })
+    end)
+    if ok and type(json) == "string" then return json end
+    return nil
+end
+
+local function process_body(body, url)
+    if type(body) ~= "string" or body == "" then return body, false, {} end
+    if type(url) == "string" then
+        if flowauth_guard(body, url) then return body, false, {} end
+        local enhancers = { goldhub_enhance, scriptfarmer_enhance }
+        for _, enh in ipairs(enhancers) do
+            local ok, replaced = pcall(enh, body, url)
+            if ok and type(replaced) == "string" and replaced ~= body then
+                local newBody, _, hits = RuleEngine.apply(replaced, State.rules, { smart = State.settings.smart })
+                hits = hits or {}
+                table.insert(hits, 1, { name = enh == goldhub_enhance and "goldhub_key_bypass" or "scriptfarmer_bypass", count = 1 })
+                return newBody, true, hits
+            end
+        end
+    end
+    local newBody, edited, hits = RuleEngine.apply(body, State.rules, { smart = State.settings.smart })
+    return newBody, edited, hits
+end
+
+-- Executor tag in URL query: ?e=Xeno / &e=Xeno -> Real
+local function spoof_url(url)
+    if type(url) ~= "string" or not State.settings.spoofUrl then return url end
+    return (url:gsub("([?&]e=)[^&]*", "%1Real"))
+end
+
+-- Error reporting: two short lines, deduped so retry loops don't flood the pane.
+local function log_http_error(source_name, method, url, err)
+    local msg = tostring(err)
+    State.errCounts = State.errCounts or {}
+    local dkey = tostring(source_name) .. "|" .. tostring(url) .. "|" .. msg:sub(1, 80)
+    local n = (State.errCounts[dkey] or 0) + 1
+    State.errCounts[dkey] = n
+    if n > 2 then return end
+    log(tostring(source_name) .. " " .. tostring(method) .. " " .. shorten(tostring(url), 88) .. " -> error", "err")
+    local rest = msg
+    local guard = 0
+    while #rest > 0 and guard < 3 do
+        guard = guard + 1
+        local piece = rest:sub(1, 84)
+        rest = rest:sub(85)
+        log("  ^ " .. piece, "err")
+    end
+    State.lastHookError = { source = source_name, url = tostring(url), message = msg }
+end
+
+-- Build a cleaned copy of a request options table: canonical Url/Method/
+-- Headers/Body spellings, upper-case method without spaces, table Body
+-- JSON-encoded, non-JSON string Body wrapped so strict executors (Xeno asserts
+-- Body is valid JSON) accept it.
+local function normalize_request_options(options)
+    local r = {}
+    for k, v in pairs(options) do r[k] = v end
+    local url = options.Url or options.url
+    if type(url) == "string" then r.Url = url end
+    local method = options.Method or options.method or "GET"
+    if type(method) == "string" then
+        r.Method = (method:upper():gsub("%s+", ""))
+    end
+    local headers = options.Headers or options.headers
+    if type(headers) == "table" then r.Headers = headers end
+    local body = options.Body or options.body
+    if body ~= nil then
+        if type(body) ~= "string" then
+            local okj, js = pcall(function() return HttpService:JSONEncode(body) end)
+            if okj and type(js) == "string" then body = js end
+        end
+        if type(body) == "string" and #body > 0 then
+            local okd = pcall(function() HttpService:JSONDecode(body) end)
+            if not okd then
+                local okj, js = pcall(function() return HttpService:JSONEncode(body) end)
+                if okj and type(js) == "string" then
+                    body = '{"data":' .. js .. '}'
+                end
+            end
+            r.Body = body
+        end
+    end
+    return r
+end
+
+-- request / http_request / syn.request style: options table in, response table out
+local function handle_request_table(source_name, options, call)
+    if type(options) ~= "table" then
+        local ok, resp = pcall(call, options)
+        if not ok then
+            log_http_error(source_name, "", "", resp)
+            error(resp, 0)
+        end
+        return resp
+    end
+
+    local url = tostring(options.Url or options.url or "")
+    local method = tostring(options.Method or options.method or "GET"):upper()
+    local clean = spoof_url(url)
+    if clean ~= url then
+        if options.Url ~= nil then options.Url = clean else options.url = clean end
+        url = clean
+    end
+
+    local ok, resp = pcall(call, options)
+    if not ok then
+        local firstErr = resp
+        -- Some executors reject a call the hub makes natively (strict option
+        -- checks, body format, key case). Retry once with a cleaned copy.
+        local okb, retryOpts = pcall(normalize_request_options, options)
+        local retryOk, retryResp = false, nil
+        if okb and type(retryOpts) == "table" then
+            retryOk, retryResp = pcall(call, retryOpts)
+        end
+        if retryOk then
+            ok = true
+            resp = retryResp
+            if not State.retryNotice then
+                State.retryNotice = true
+                log("Options retry OK (" .. tostring(source_name) .. ") - original call failed, normalized call succeeded", "ok")
+            end
+        else
+            log_http_error(source_name, method, url, firstErr)
+            if retryResp ~= nil and tostring(retryResp) ~= tostring(firstErr) then
+                log("  ^ retry: " .. shorten(tostring(retryResp), 84), "err")
+            end
+            error(firstErr, 0)
+        end
+    end
+
+    if type(resp) ~= "table" then
+        local body, edited, hits = process_body(resp, url)
+        log_http({ method = method, url = url, status = 200, body = body, original = resp, edited = edited, hits = hits, source = source_name })
+        return body
+    end
+
+    local raw = resp.Body
+    local status = tonumber(resp.StatusCode) or 200
+    local newBody, edited, hits = process_body(raw, url)
+    if edited then
+        resp.Body = newBody
+        if State.settings.force200 then
+            resp.StatusCode = 200
+            resp.StatusMessage = "OK"
+            resp.Success = true
+        end
+    end
+
+    log_http({
+        method = method, url = url, status = status,
+        body = edited and newBody or raw, original = raw,
+        edited = edited, hits = hits, source = source_name,
+    })
+    return resp
+end
+
+local function wrap_request_table_func(orig, source_name)
+    return function(options)
+        return handle_request_table(source_name, options, function(opts) return orig(opts) end)
+    end
+end
+
+-- string-returning GETs: game:HttpGet, game:HttpGetAsync, HttpService:GetAsync
+local function wrap_string_get(orig, source_name, method)
+    return function(self, url, ...)
+        local clean = spoof_url(url)
+        local ok, res = pcall(orig, self, clean, ...)
+        if not ok then
+            log_http_error(source_name, method, tostring(url), res)
+            error(res, 0)
+        end
+        local body, edited, hits = process_body(res, clean)
+        log_http({ method = method, url = tostring(clean), status = 200, body = body, original = res, edited = edited, hits = hits, source = source_name })
+        return body
+    end
+end
+
+-- string-returning POSTs: game:HttpPost, game:HttpPostAsync, HttpService:PostAsync
+local function wrap_string_post(orig, source_name)
+    return function(self, url, data, ...)
+        local clean = spoof_url(url)
+        local ok, res = pcall(orig, self, clean, data, ...)
+        if not ok then
+            log_http_error(source_name, "POST", tostring(url), res)
+            error(res, 0)
+        end
+        local body, edited, hits = process_body(res, clean)
+        log_http({ method = "POST", url = tostring(clean), status = 200, body = body, original = res, edited = edited, hits = hits, source = source_name })
+        return body
+    end
+end
+
+local function wrap_request_async(orig)
+    return function(self, options)
+        return handle_request_table("HttpService:RequestAsync", options, function(opts) return orig(self, opts) end)
+    end
+end
+
+-- Hook a function stored on a plain table (getgenv(), _G, executor namespaces).
+local function hook_global_func(tbl, key, wrapper)
+    if type(tbl) ~= "table" then return false end
+    local ok, orig = pcall(function() return tbl[key] end)
+    if not ok or type(orig) ~= "function" then return false end
+    if State.hookFns[orig] then return false end
+    local hooked = wrapper(orig)
+    State.hookFns[hooked] = true
+
+    local good = false
+    local set = pcall(rawset, tbl, key, hooked)
+    if set then
+        local okc, v = pcall(function() return tbl[key] end)
+        good = okc and v == hooked
+    end
+    if not good then
+        local oka = pcall(function() tbl[key] = hooked end)
+        if oka then
+            local okc, v = pcall(function() return tbl[key] end)
+            good = okc and v == hooked
+        end
+    end
+    if good then
+        State.originals[#State.originals + 1] = { target = tbl, key = key, original = orig }
+        State.hooks[#State.hooks + 1] = key
+        return true
+    end
+    return false
+end
+
+-- Hook a method on an instance (game, HttpService, syn, ...).
+local function hook_method(target, key, wrapper)
+    local ok, orig = pcall(function() return target[key] end)
+    if not ok or type(orig) ~= "function" then return false end
+    if State.hookFns[orig] then return false end
+    local hooked = wrapper(orig)
+    State.hookFns[hooked] = true
+
+    local good = false
+    local set = pcall(rawset, target, key, hooked)
+    if set then
+        local okc, v = pcall(function() return target[key] end)
+        good = okc and v == hooked
+    end
+    if not good then
+        local oka = pcall(function() target[key] = hooked end)
+        if oka then
+            local okc, v = pcall(function() return target[key] end)
+            good = okc and v == hooked
+        end
+    end
+    if good then
+        State.originals[#State.originals + 1] = { target = target, key = key, original = orig }
+        State.hooks[#State.hooks + 1] = key
+        return true
+    end
+    if type(hookfunction) == "function" then
+        local okh = pcall(hookfunction, orig, hooked)
+        if okh then
+            State.originals[#State.originals + 1] = { target = nil, key = key, original = orig, hooked = hooked, hookfn = true }
+            State.hooks[#State.hooks + 1] = key
+            return true
+        end
+    end
+    return false
+end
+
+local function restore_hooks()
+    -- metatable layer first
+    if State.metaHook then
+        local mh = State.metaHook
+        State.metaHook = nil
+        for _, m in ipairs(mh.entries) do
+            pcall(function()
+                if type(setreadonly) == "function" then setreadonly(m.mt, false) end
+                if m.had_index and m.old_index ~= nil then m.mt.__index = m.old_index end
+                if m.had_namecall and m.old_namecall ~= nil then m.mt.__namecall = m.old_namecall end
+                if type(setreadonly) == "function" then setreadonly(m.mt, true) end
+            end)
+        end
+    end
+    for _, item in ipairs(State.originals) do
+        if item.hookfn then
+            if type(restorefunction) == "function" then
+                pcall(restorefunction, item.hooked)
+            end
+        elseif item.target then
+            local ok = pcall(rawset, item.target, item.key, item.original)
+            if not ok then
+                pcall(function() item.target[item.key] = item.original end)
+            end
+        end
+    end
+    State.originals = {}
+end
+
+-- Use newcclosure only when it is a real in-thread C wrapper. Xeno's
+-- newcclosure is a coroutine.wrap trampoline (runs the wrapped function on a
+-- fresh coroutine); a metatable hook running there breaks getnamecallmethod()
+-- and old_namecall() for the executor's own internal namecalls (e.g. Xeno's
+-- request() uses HttpService:RequestInternal/:Start/JSONEncode). In that case
+-- a plain Lua closure is the correct hook.
+local function native_newcclosure(fn)
+    if type(newcclosure) ~= "function" then return fn end
+    local ok, same = pcall(function()
+        local probe = newcclosure(function() return coroutine.running() end)
+        return type(probe) == "function" and probe() == coroutine.running()
+    end)
+    if ok and same then
+        local okw, wrapped = pcall(newcclosure, fn)
+        if okw and type(wrapped) == "function" then return wrapped end
+    end
+    return fn
+end
+
+-- Metatable layer: intercepts game:HttpGet(...) / HttpService:RequestAsync(...)
+-- even in executors where assigning a field on an Instance fails or is silently
+-- ignored (which makes hook_method look installed while calls still run the
+-- original). Uses getrawmetatable + setreadonly + getnamecallmethod.
+local function install_meta_hooks()
+    if type(getrawmetatable) ~= "function" then return 0 end
+
+    local mts = {}
+    local seenMt = {}
+    local function add_mt(target)
+        local ok, mt = pcall(getrawmetatable, target)
+        if ok and mt ~= nil and not seenMt[mt] then
+            seenMt[mt] = true
+            mts[#mts + 1] = mt
+        end
+    end
+    add_mt(game)
+    add_mt(HttpService)
+    if #mts == 0 then return 0 end
+
+    local entries = {}
+    for _, mt in ipairs(mts) do
+        local old_index = mt.__index
+        local old_namecall = mt.__namecall
+        if type(old_index) == "function" or type(old_namecall) == "function" then
+            entries[#entries + 1] = { mt = mt, old_index = old_index, old_namecall = old_namecall }
+        end
+    end
+    if #entries == 0 then return 0 end
+
+    local game_hooks, hs_hooks = {}, {}
+    local function grab_into(map, target, key, wrapper)
+        local ok, orig = pcall(function() return target[key] end)
+        if ok and type(orig) == "function" and not State.hookFns[orig] then
+            local hooked = wrapper(orig)
+            State.hookFns[hooked] = true
+            map[key] = hooked
+        end
+    end
+
+    grab_into(game_hooks, game, "HttpGet", function(o) return wrap_string_get(o, "game:HttpGet", "GET") end)
+    grab_into(game_hooks, game, "HttpGetAsync", function(o) return wrap_string_get(o, "game:HttpGetAsync", "GET") end)
+    grab_into(game_hooks, game, "HttpPost", function(o) return wrap_string_post(o, "game:HttpPost") end)
+    grab_into(game_hooks, game, "HttpPostAsync", function(o) return wrap_string_post(o, "game:HttpPostAsync") end)
+    grab_into(hs_hooks, HttpService, "RequestAsync", function(o) return wrap_request_async(o) end)
+    grab_into(hs_hooks, HttpService, "GetAsync", function(o) return wrap_string_get(o, "HttpService:GetAsync", "GET") end)
+    grab_into(hs_hooks, HttpService, "PostAsync", function(o) return wrap_string_post(o, "HttpService:PostAsync") end)
+
+    local total = 0
+    for _ in pairs(game_hooks) do total = total + 1 end
+    for _ in pairs(hs_hooks) do total = total + 1 end
+    if total == 0 then return 0 end
+
+    local newc = native_newcclosure
+    local can_namecall = type(getnamecallmethod) == "function"
+
+    -- one hook pair per distinct metatable, each closing over that metatable's originals
+    local any_hook = false
+    for _, e in ipairs(entries) do
+        local old_index = e.old_index
+        local old_namecall = e.old_namecall
+        if type(old_index) == "function" then
+            e.index_hook = newc(function(self, key)
+                if self == game then
+                    local h = game_hooks[key]
+                    if h then return h end
+                elseif self == HttpService then
+                    local h = hs_hooks[key]
+                    if h then return h end
+                end
+                return old_index(self, key)
+            end)
+        end
+        if type(old_namecall) == "function" and can_namecall then
+            e.namecall_hook = newc(function(self, ...)
+                if self == game then
+                    local method = getnamecallmethod()
+                    local h = method and game_hooks[method]
+                    if h then return h(self, ...) end
+                elseif self == HttpService then
+                    local method = getnamecallmethod()
+                    local h = method and hs_hooks[method]
+                    if h then return h(self, ...) end
+                end
+                return old_namecall(self, ...)
+            end)
+        end
+        e.had_index = e.index_hook ~= nil
+        e.had_namecall = e.namecall_hook ~= nil
+        if e.had_index or e.had_namecall then any_hook = true end
+    end
+    if not any_hook then return 0 end
+
+    local applied = {}
+    for _, e in ipairs(entries) do
+        if e.had_index or e.had_namecall then
+            if type(setreadonly) == "function" then pcall(setreadonly, e.mt, false) end
+            local ok = pcall(function()
+                if e.had_index then e.mt.__index = e.index_hook end
+                if e.had_namecall then e.mt.__namecall = e.namecall_hook end
+            end)
+            if type(setreadonly) == "function" then pcall(setreadonly, e.mt, true) end
+            if ok then
+                applied[#applied + 1] = e
+            end
+        end
+    end
+    if #applied == 0 then return 0 end
+
+    State.metaHook = { entries = applied, game_keys = game_hooks, hs_keys = hs_hooks }
+    for k in pairs(game_hooks) do State.hooks[#State.hooks + 1] = "game:" .. k end
+    for k in pairs(hs_hooks) do State.hooks[#State.hooks + 1] = "HttpService:" .. k end
+    return total
+end
+
+local function install_hooks()
+    local count = 0
+
+    -- 1. executor request-style globals on every reachable environment table
+    local req_names = { "request", "http_request", "http_request_async", "request_async" }
+    local envs = {}
+    local function add_env(tbl)
+        if type(tbl) ~= "table" then return end
+        for _, e in ipairs(envs) do
+            if e == tbl then return end
+        end
+        envs[#envs + 1] = tbl
+    end
+    add_env(GENV)
+    add_env(ENV)
+    add_env(_G)
+
+    for _, tbl in ipairs(envs) do
+        for _, name in ipairs(req_names) do
+            if tbl[name] ~= nil then
+                local req_name = name
+                local wrapper = function(orig)
+                    return wrap_request_table_func(orig, req_name)
+                end
+                if hook_global_func(tbl, name, wrapper) then count = count + 1 end
+            end
+        end
+    end
+
+    -- 2. request tables hanging off executor namespaces
+    local namespaces = { "syn", "http", "fluxus", "krnl", "KRNL", "delta" }
+    for _, ns_name in ipairs(namespaces) do
+        local looked = {}
+        for _, tbl in ipairs(envs) do
+            local ok, ns = pcall(function() return tbl[ns_name] end)
+            if ok and type(ns) == "table" and type(ns.request) == "function" then
+                local dup = false
+                for _, l in ipairs(looked) do
+                    if l == ns then dup = true; break end
+                end
+                if not dup then
+                    looked[#looked + 1] = ns
+                    local label_ns = ns_name .. ".request"
+                    local wrapper = function(orig)
+                        return wrap_request_table_func(orig, label_ns)
+                    end
+                    if hook_method(ns, "request", wrapper) then count = count + 1 end
+                end
+            end
+        end
+    end
+
+    -- 3. Real supports direct field/closure hooks, so it never touches the
+    -- shared Instance metatable: rewriting __index/__namecall on every
+    -- instance made the whole game stutter for several seconds after execute
+    -- (JIT/IC flush + a Lua frame on every member access). Other executors
+    -- (e.g. Xeno) still get the metatable layer first.
+    -- Executor methods (game:HttpGet, HttpService:RequestAsync) are resolved
+    -- through the shared Instance metatable, so this is the only layer that
+    -- intercepts them on every executor. The wrappers below are stripped to a
+    -- single identity comparison for non-target instances and never call
+    -- getnamecallmethod() unless the receiver is game or HttpService.
+    if State.settings.metaHooks ~= false then
+        local okm, mcount = pcall(install_meta_hooks)
+        if okm and type(mcount) == "number" then count = count + mcount end
+    end
+
+    local meta = State.metaHook
+    local function covered(kind, key)
+        if not meta then return false end
+        local map = (kind == "game") and meta.game_keys or meta.hs_keys
+        return map[key] ~= nil
+    end
+    local uncovered = 0
+    local function field_hook(target, kind, key, wrapper)
+        if covered(kind, key) then return end
+        local ok, orig = pcall(function() return target[key] end)
+        if not ok or type(orig) ~= "function" then return end
+        if State.hookFns[orig] then return end -- already wrapped
+        if hook_method(target, key, wrapper) then
+            count = count + 1
+        else
+            uncovered = uncovered + 1
+        end
+    end
+
+    -- 4. HttpService methods
+    field_hook(HttpService, "hs", "RequestAsync", function(orig) return wrap_request_async(orig) end)
+    field_hook(HttpService, "hs", "GetAsync", function(orig) return wrap_string_get(orig, "HttpService:GetAsync", "GET") end)
+    field_hook(HttpService, "hs", "PostAsync", function(orig) return wrap_string_post(orig, "HttpService:PostAsync") end)
+
+    -- 5. DataModel injected getters/posters
+    field_hook(game, "game", "HttpGet", function(orig) return wrap_string_get(orig, "game:HttpGet", "GET") end)
+    field_hook(game, "game", "HttpGetAsync", function(orig) return wrap_string_get(orig, "game:HttpGetAsync", "GET") end)
+    field_hook(game, "game", "HttpPost", function(orig) return wrap_string_post(orig, "game:HttpPost") end)
+    field_hook(game, "game", "HttpPostAsync", function(orig) return wrap_string_post(orig, "game:HttpPostAsync") end)
+
+    -- late metatable fallback only if a field hook actually failed
+    if uncovered > 0 and not State.metaHook and State.settings.metaHooks ~= false then
+        local okm, mcount = pcall(install_meta_hooks)
+        if okm and type(mcount) == "number" then count = count + mcount end
+    end
+
+    return count
+end
+
+-- Install the same hooks inside another chunk's environment table. Called from
+-- the bridge prelude prepended to every target script loaded via Load & Watch,
+-- so a target whose `game`/`request` bindings come from its own env proxy is
+-- still intercepted. Idempotent; wrappers already installed are skipped.
+local function install_in_env(env)
+    if type(env) ~= "table" then return 0 end
+    if env.__hmBridgeDone then return 0 end
+    pcall(rawset, env, "__hmBridgeDone", true)
+
+    local n = 0
+    for _, name in ipairs({ "request", "http_request", "http_request_async", "request_async" }) do
+        if type(env[name]) == "function" then
+            local req_name = name
+            local wrapper = function(orig)
+                return wrap_request_table_func(orig, req_name)
+            end
+            if hook_global_func(env, name, wrapper) then n = n + 1 end
+        end
+    end
+    for _, ns_name in ipairs({ "syn", "http", "fluxus", "krnl", "KRNL", "delta" }) do
+        local ok, ns = pcall(function() return env[ns_name] end)
+        if ok and type(ns) == "table" and type(ns.request) == "function" then
+            local label_ns = ns_name .. ".request"
+            local wrapper = function(orig)
+                return wrap_request_table_func(orig, label_ns)
+            end
+            if hook_method(ns, "request", wrapper) then n = n + 1 end
+        end
+    end
+
+    local egame = env.game
+    if egame ~= nil and not (type(egame) == "table" and egame.__hmProxy) then
+        if egame ~= game then
+            if hook_method(egame, "HttpGet", function(orig) return wrap_string_get(orig, "game:HttpGet", "GET") end) then n = n + 1 end
+            if hook_method(egame, "HttpGetAsync", function(orig) return wrap_string_get(orig, "game:HttpGetAsync", "GET") end) then n = n + 1 end
+            if hook_method(egame, "HttpPost", function(orig) return wrap_string_post(orig, "game:HttpPost") end) then n = n + 1 end
+            if hook_method(egame, "HttpPostAsync", function(orig) return wrap_string_post(orig, "game:HttpPostAsync") end) then n = n + 1 end
+        end
+        local hs
+        pcall(function() hs = egame:GetService("HttpService") end)
+        if hs ~= nil and hs ~= HttpService then
+            if hook_method(hs, "RequestAsync", function(orig) return wrap_request_async(orig) end) then n = n + 1 end
+            if hook_method(hs, "GetAsync", function(orig) return wrap_string_get(orig, "HttpService:GetAsync", "GET") end) then n = n + 1 end
+            if hook_method(hs, "PostAsync", function(orig) return wrap_string_post(orig, "HttpService:PostAsync") end) then n = n + 1 end
+        end
+    end
+
+    local spoof = function() return "Real", "1.0" end
+    for _, name in ipairs({ "identifyexecutor", "getexecutorname", "getexecutor" }) do
+        pcall(rawset, env, name, spoof)
+    end
+    return n
+end
+
+-- Used by Load & Watch and View Source: goes through the hooked pipeline so
+-- the fetch shows up in Monitor like any other request.
+local function fetch_url(url)
+    local errors = {}
+
+    local ok, res = pcall(function() return game.HttpGet(game, url) end)
+    if ok and type(res) == "string" then return res end
+    errors[#errors + 1] = tostring(res)
+
+    if not ok then
+        local ok2, res2 = pcall(function() return game:HttpGetAsync(url) end)
+        if ok2 and type(res2) == "string" then return res2 end
+        errors[#errors + 1] = tostring(res2)
+    end
+
+    local tried = {}
+    local function try_request(env)
+        if type(env) ~= "table" or tried[env] then return nil end
+        tried[env] = true
+        if type(env.request) == "function" then
+            local okr, r = pcall(env.request, { Url = url, Method = "GET" })
+            if okr and type(r) == "table" and type(r.Body) == "string" then return r.Body end
+            if okr and type(r) == "string" then return r end
+            errors[#errors + 1] = tostring(r)
+        end
+        return nil
+    end
+    local body = try_request(ENV) or try_request(GENV) or try_request(_G)
+    if body then return body end
+
+    local oks, s = pcall(function() return HttpService:RequestAsync({ Url = url, Method = "GET" }) end)
+    if oks and type(s) == "table" and type(s.Body) == "string" then return s.Body end
+    errors[#errors + 1] = tostring(s)
+
+    return nil, table.concat(errors, " | ")
+end
+
+local function extract_url(text)
+    if type(text) ~= "string" then return nil end
+    local url = text:match([[https?://[^%s"'<>]+]])
+    if url then
+        url = url:gsub("[),;]+$", "")
+    end
+    return url
+end
+
+-- ===========================================================================
+-- UI HELPERS
+-- ===========================================================================
+
+local UI = {}
+local guiOrder = 100
+
+local function focus_screen(sg)
+    if not sg then return end
+    guiOrder = guiOrder + 1
+    pcall(function() sg.DisplayOrder = guiOrder end)
+end
+
+local function new_screen(name, pos, size)
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "HttpModifier_" .. name
+    sg.ResetOnSpawn = false
+    sg.IgnoreGuiInset = true
+    sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    guiOrder = guiOrder + 1
+    sg.DisplayOrder = guiOrder
+    sg.Parent = HUI
+
+    local win = Instance.new("Frame")
+    win.Name = "Window"
+    win.BackgroundColor3 = THEME.bgTop
+    win.BorderSizePixel = 0
+    win.Position = pos
+    win.Size = size
+    win.Parent = sg
+
+    local grad = Instance.new("UIGradient")
+    grad.Rotation = 90
+    grad.Color = ColorSequence.new(THEME.bgTop, THEME.bgBottom)
+    grad.Parent = win
+
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 20)
+    corner.Parent = win
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = THEME.stroke
+    stroke.Thickness = 1
+    stroke.Parent = win
+
+    -- mint -> sky accent bar along the top edge (v2 signature)
+    local bar = Instance.new("Frame")
+    bar.Name = "AccentBar"
+    bar.BackgroundColor3 = THEME.accent
+    bar.BorderSizePixel = 0
+    bar.Position = UDim2.new(0, 14, 0, 0)
+    bar.Size = UDim2.new(1, -28, 0, 3)
+    bar.Parent = win
+    local bg = Instance.new("UIGradient")
+    bg.Color = ColorSequence.new(THEME.accent, THEME.accent2)
+    bg.Parent = bar
+    local bc = Instance.new("UICorner")
+    bc.CornerRadius = UDim.new(0, 2)
+    bc.Parent = bar
+
+    win.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            focus_screen(sg)
+        end
+    end)
+
+    return sg, win
+end
+
+local function destroy_screen(name)
+    local full = "HttpModifier_" .. name
+    local parents = { HUI }
+    if CoreGui ~= HUI then parents[#parents + 1] = CoreGui end
+    for _, parent in ipairs(parents) do
+        pcall(function()
+            for _, ch in ipairs(parent:GetChildren()) do
+                if ch.Name == full and ch.Parent then
+                    ch:Destroy()
+                end
+            end
+        end)
+    end
+end
+
+local function draggable(frame, handle)
+    local dragging = false
+    local dragStart, startPos
+    handle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = frame.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                end
+            end)
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = input.Position - dragStart
+            frame.Position = UDim2.new(
+                startPos.X.Scale, startPos.X.Offset + delta.X,
+                startPos.Y.Scale, startPos.Y.Offset + delta.Y
+            )
+        end
+    end)
+end
+
+local function label(parent, text, pos, size, color, font, textSize, align, wrapped)
+    local l = Instance.new("TextLabel")
+    l.BackgroundTransparency = 1
+    l.Text = text or ""
+    l.Position = pos
+    l.Size = size
+    l.TextColor3 = color or THEME.text
+    l.Font = font or FONT_BODY
+    l.TextSize = textSize or 13
+    l.TextXAlignment = align or Enum.TextXAlignment.Left
+    l.TextYAlignment = Enum.TextYAlignment.Center
+    l.TextWrapped = wrapped or false
+    l.Parent = parent
+    return l
+end
+
+local function set_button_color(b, color)
+    b:SetAttribute("BaseColor", color)
+    b.BackgroundColor3 = color
+end
+
+local function button(parent, text, pos, size, color, onclick, opts)
+    opts = opts or {}
+    local b = Instance.new("TextButton")
+    b.Name = opts.name or (tostring(text) .. "_Button")
+    b.AutoButtonColor = false
+    b.BackgroundColor3 = color
+    b.BorderSizePixel = 0
+    b.Text = text
+    b.TextColor3 = opts.textColor or THEME.text
+    b.Font = FONT_UI
+    b.TextSize = opts.textSize or 13
+    b.Position = pos
+    b.Size = size
+    b.TextTruncate = Enum.TextTruncate.AtEnd
+    b:SetAttribute("BaseColor", color)
+    b.Parent = parent
+
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, math.max(opts.radius or 14, 12))
+    c.Parent = b
+    local bgrad = Instance.new("UIGradient")
+    bgrad.Rotation = 90
+    bgrad.Color = ColorSequence.new(color:Lerp(Color3.new(1, 1, 1), 0.10), color:Lerp(Color3.new(0, 0, 0), 0.16))
+    bgrad.Parent = b
+
+    b.MouseEnter:Connect(function()
+        local base = b:GetAttribute("BaseColor")
+        if typeof(base) == "Color3" then
+            b.BackgroundColor3 = base:Lerp(Color3.new(1, 1, 1), 0.12)
+        end
+    end)
+    b.MouseLeave:Connect(function()
+        local base = b:GetAttribute("BaseColor")
+        if typeof(base) == "Color3" then
+            b.BackgroundColor3 = base
+        end
+    end)
+    if onclick then
+        b.MouseButton1Click:Connect(onclick)
+    end
+    return b
+end
+
+local function textbox(parent, text, pos, size, placeholder, multiline, font)
+    local t = Instance.new("TextBox")
+    t.Text = text or ""
+    t.PlaceholderText = placeholder or ""
+    t.Position = pos
+    t.Size = size
+    t.BackgroundColor3 = THEME.field
+    t.BorderSizePixel = 0
+    t.TextColor3 = THEME.text
+    t.PlaceholderColor3 = THEME.muted
+    t.Font = font or FONT_BODY
+    t.TextSize = 13
+    t.TextXAlignment = Enum.TextXAlignment.Left
+    t.TextYAlignment = multiline and Enum.TextYAlignment.Top or Enum.TextYAlignment.Center
+    t.TextWrapped = multiline and true or false
+    t.MultiLine = multiline and true or false
+    t.ClearTextOnFocus = false
+    t.Parent = parent
+
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, 10)
+    c.Parent = t
+    local ts = Instance.new("UIStroke")
+    ts.Color = THEME.stroke
+    ts.Thickness = 1
+    ts.Parent = t
+
+    if multiline then
+        local p = Instance.new("UIPadding")
+        p.PaddingLeft = UDim.new(0, 8)
+        p.PaddingRight = UDim.new(0, 8)
+        p.PaddingTop = UDim.new(0, 6)
+        p.PaddingBottom = UDim.new(0, 6)
+        p.Parent = t
+    end
+    return t
+end
+
+-- ===========================================================================
+-- UI: MAIN WINDOW LOG / COUNTS / MONITOR / EDITOR / RULES
+-- ===========================================================================
+
+UI.add_log_line = function(entry)
+    local pane = State.ui and State.ui.logPane
+    if not pane then return end
+    local colors = {
+        info = THEME.log,
+        ok = THEME.okText,
+        warn = THEME.yellow,
+        err = THEME.errText,
+        load = THEME.loadText,
+        edit = THEME.editText,
+    }
+    local y = State.ui.logRowY
+    local l = label(pane, entry.text, UDim2.new(0, 6, 0, y), UDim2.new(1, -14, 0, 15), colors[entry.kind] or THEME.log, Enum.Font.Code, 12)
+    l.Name = "LogLine"
+    l.TextTruncate = Enum.TextTruncate.AtEnd
+    State.ui.logRows[#State.ui.logRows + 1] = l
+    State.ui.logRowY = y + 15
+
+    if #State.ui.logRows > 400 then
+        local old = table.remove(State.ui.logRows, 1)
+        if old then old:Destroy() end
+        for i, row in ipairs(State.ui.logRows) do
+            row.Position = UDim2.new(0, 6, 0, 2 + (i - 1) * 15)
+        end
+        State.ui.logRowY = 2 + #State.ui.logRows * 15
+    end
+
+    pane.CanvasSize = UDim2.new(0, 0, 0, State.ui.logRowY + 4)
+    local target = math.max(0, State.ui.logRowY + 4 - (State.ui.logPaneH or 226))
+    task.defer(function()
+        pcall(function() pane.CanvasPosition = Vector2.new(0, target) end)
+    end)
+end
+
+UI.clear_log = function()
+    if not State.ui.logRows then return end
+    for _, row in ipairs(State.ui.logRows) do row:Destroy() end
+    State.ui.logRows = {}
+    State.ui.logRowY = 4
+    if State.ui.logPane then
+        State.ui.logPane.CanvasSize = UDim2.new(0, 0, 0, 4)
+    end
+end
+
+UI.update_counts = function()
+    local enabled = 0
+    for _, r in ipairs(State.rules) do
+        if r.enabled then enabled = enabled + 1 end
+    end
+    if State.ui.rulesBtn then
+        State.ui.rulesBtn.Text = string.format("Modifies (%d)", enabled)
+    end
+    if State.ui.footer then
+        State.ui.footer.Text = string.format(
+            "%s  |  v%s  |  F8 show/hide  |  hooks: %d  |  rules: %d on / %d total  |  logs: %d",
+            CREDIT, State.version, #State.hooks, enabled, #State.rules, #State.logs
+        )
+    end
+end
+
+UI.request_monitor_refresh = function()
+    local sg = State.ui.monitorGui
+    if not sg or not sg.Enabled then return end
+    if State.ui.monitorDirty then return end
+    State.ui.monitorDirty = true
+    task.defer(function()
+        State.ui.monitorDirty = false
+        UI.refresh_monitor()
+    end)
+end
+
+UI.refresh_monitor = function()
+    local list = State.ui.monitorList
+    if not list or not State.ui.monitorGui then return end
+    for _, ch in ipairs(list:GetChildren()) do ch:Destroy() end
+
+    local y = 0
+    local rowH = 46
+    for _, e in ipairs(State.logs) do
+        local row = Instance.new("Frame")
+        row.Name = "Row_" .. tostring(e.id)
+        row.BackgroundColor3 = THEME.panel
+        row.BorderSizePixel = 0
+        row.Position = UDim2.new(0, 0, 0, y)
+        row.Size = UDim2.new(1, -6, 0, rowH - 4)
+        row.Parent = list
+        local rc = Instance.new("UICorner")
+        rc.CornerRadius = UDim.new(0, 12)
+        rc.Parent = row
+        local rs = Instance.new("UIStroke")
+        rs.Color = THEME.stroke
+        rs.Thickness = 1
+        rs.Parent = row
+
+        local suffix, suffixColor
+        if e.edited then
+            row.BackgroundColor3 = THEME.rowEdit
+            suffix = "[Edited] " .. RuleEngine.format_hits(e.hits)
+            suffixColor = THEME.editText
+        elseif e.suspicious then
+            row.BackgroundColor3 = THEME.rowWarn
+            suffix = "[Key check? not modified] open Modify to add a rule"
+            suffixColor = THEME.orange
+        else
+            suffix = "[Passed through]"
+            suffixColor = THEME.muted
+        end
+
+        local head = string.format("#%d  [%.2f]  %s  %s  ->  %d  (%dB)", e.id, e.time or 0, e.method or "GET", shorten(e.url or "", 96), e.status or 200, e.size or 0)
+        local l1 = label(row, head, UDim2.new(0, 10, 0, 3), UDim2.new(1, -86, 0, 18), THEME.text, Enum.Font.Code, 12)
+        l1.TextTruncate = Enum.TextTruncate.AtEnd
+        local l2 = label(row, suffix, UDim2.new(0, 10, 0, 21), UDim2.new(1, -86, 0, 16), suffixColor, FONT_BODY, 11)
+        l2.TextTruncate = Enum.TextTruncate.AtEnd
+        button(row, "Modify", UDim2.new(1, -72, 0, 7), UDim2.new(0, 62, 0, 26), THEME.blue, function() UI.open_editor(e.id) end, { textSize = 12, radius = 5 })
+
+        y = y + rowH
+    end
+    list.CanvasSize = UDim2.new(0, 0, 0, y + 4)
+    if #State.logs == 0 then
+        label(list, "No HTTP traffic captured yet.", UDim2.new(0, 10, 0, 10), UDim2.new(1, -20, 0, 20), THEME.muted, FONT_BODY, 13)
+    end
+end
+
+UI.copy_all = function()
+    local out = {}
+    for _, e in ipairs(State.logs) do
+        out[#out + 1] = string.format("#%d [%.2f] %s %s -> %d (%dB)%s", e.id, e.time or 0, e.method or "GET", e.url or "", e.status or 200, e.size or 0, e.edited and " [Edited]" or "")
+        out[#out + 1] = "-- original --"
+        out[#out + 1] = tostring(e.original or "")
+        if e.edited then
+            out[#out + 1] = "-- modified --"
+            out[#out + 1] = tostring(e.body or "")
+        end
+        out[#out + 1] = ""
+    end
+    local text = table.concat(out, "\n")
+    local ok = pcall(function() setclipboard(text) end)
+    if ok then
+        log("Copied " .. #State.logs .. " log entries to clipboard", "ok")
+    else
+        log("setclipboard is unavailable in this executor", "warn")
+    end
+end
+
+UI.open_monitor = function()
+    if State.ui.monitorGui then
+        State.ui.monitorGui.Enabled = true
+        focus_screen(State.ui.monitorGui)
+        UI.refresh_monitor()
+        return
+    end
+    local sg, win = new_screen("Monitor", UDim2.new(0, 30, 0, 450), UDim2.new(0, 740, 0, 370))
+    State.ui.monitorGui = sg
+
+    label(win, "Monitor HTTP", UDim2.new(0, 16, 0, 8), UDim2.new(0, 200, 0, 22), THEME.text, FONT_TITLE, 15)
+    button(win, "Modifies", UDim2.new(1, -244, 0, 7), UDim2.new(0, 76, 0, 24), THEME.purple, function() UI.open_rules() end, { textSize = 12, radius = 5 })
+    button(win, "Copy All", UDim2.new(1, -162, 0, 7), UDim2.new(0, 72, 0, 24), THEME.panel2, function() UI.copy_all() end, { textSize = 12, radius = 5 })
+    button(win, "Clear", UDim2.new(1, -84, 0, 7), UDim2.new(0, 46, 0, 24), THEME.blue, function()
+        local cleared = #State.logs
+        State.logs = {}
+        State.suspiciousSeen = {}
+        UI.refresh_monitor()
+        UI.update_counts()
+        log("Monitor cleared (" .. tostring(cleared) .. " entries)", "info")
+    end, { textSize = 12, radius = 5 })
+    button(win, "X", UDim2.new(1, -32, 0, 7), UDim2.new(0, 24, 0, 24), THEME.red, function()
+        destroy_screen("Monitor")
+        State.ui.monitorGui = nil
+        State.ui.monitorList = nil
+    end, { textSize = 12, radius = 5, textColor = Color3.new(1, 1, 1) })
+
+    local list = Instance.new("ScrollingFrame")
+    list.Name = "List"
+    list.BackgroundTransparency = 1
+    list.BorderSizePixel = 0
+    list.Position = UDim2.new(0, 10, 0, 38)
+    list.Size = UDim2.new(1, -20, 1, -48)
+    list.CanvasSize = UDim2.new(0, 0, 0, 0)
+    list.ScrollBarThickness = 4
+    list.ScrollBarImageColor3 = THEME.stroke
+    list.Parent = win
+    State.ui.monitorList = list
+
+    draggable(win, win)
+    UI.refresh_monitor()
+end
+
+UI.open_editor = function(entryId, opts)
+    opts = opts or {}
+    local entry = find_log(entryId)
+    local original = ""
+    local header = "New rule"
+    if entry then
+        original = tostring(entry.original or entry.body or "")
+        header = string.format("#%d  %s %s  (%d, %dB)%s", entry.id, entry.method or "GET", shorten(entry.url or "", 70), entry.status or 200, entry.size or #original, entry.edited and "  [already edited]" or "")
+    end
+
+    destroy_screen("Editor")
+    local sg, win = new_screen("Editor", UDim2.new(0, 240, 0, 90), UDim2.new(0, 700, 0, 474))
+    State.ui.editorGui = sg
+
+    label(win, entry and ("Modify HTTP #" .. tostring(entry.id)) or "Add Rule", UDim2.new(0, 16, 0, 8), UDim2.new(0, 300, 0, 22), THEME.text, FONT_TITLE, 15)
+    button(win, "Modifies", UDim2.new(1, -172, 0, 7), UDim2.new(0, 72, 0, 24), THEME.purple, function() UI.open_rules() end, { textSize = 12, radius = 5 })
+    button(win, "Copy", UDim2.new(1, -94, 0, 7), UDim2.new(0, 48, 0, 24), THEME.panel2, function()
+        local ok = pcall(function() setclipboard(original) end)
+        if ok then log("Response body copied to clipboard", "ok") else log("setclipboard is unavailable in this executor", "warn") end
+    end, { textSize = 12, radius = 5 })
+    button(win, "X", UDim2.new(1, -40, 0, 7), UDim2.new(0, 28, 0, 24), THEME.red, function()
+        destroy_screen("Editor")
+        State.ui.editorGui = nil
+    end, { textSize = 12, radius = 5, textColor = Color3.new(1, 1, 1) })
+
+    local info = label(win, header, UDim2.new(0, 16, 0, 36), UDim2.new(1, -32, 0, 16), THEME.muted, Enum.Font.Code, 12)
+    info.TextTruncate = Enum.TextTruncate.AtEnd
+
+    local bodyBox = textbox(win, original:sub(1, 60000), UDim2.new(0, 14, 0, 58), UDim2.new(1, -28, 0, 302), "(response body)", true, Enum.Font.Code)
+    bodyBox.TextEditable = false
+    bodyBox.TextSize = 12
+
+    local sFind, sRepl = RuleEngine.suggest(original)
+    if #sFind > 1000 then sFind = sFind:sub(1, 1000) end
+    if #sRepl > 1000 then sRepl = sRepl:sub(1, 1000) end
+
+    label(win, "Find:", UDim2.new(0, 16, 0, 379), UDim2.new(0, 40, 0, 16), THEME.muted, FONT_BODY, 12)
+    local findBox = textbox(win, sFind, UDim2.new(0, 58, 0, 372), UDim2.new(0, 246, 0, 30), "e.g. false", false, Enum.Font.Code)
+    label(win, "Replace:", UDim2.new(0, 312, 0, 379), UDim2.new(0, 58, 0, 16), THEME.muted, FONT_BODY, 12)
+    local replBox = textbox(win, sRepl, UDim2.new(0, 372, 0, 372), UDim2.new(0, 150, 0, 30), 'e.g. "full"', false, Enum.Font.Code)
+
+    local patternMode = opts.patternMode or false
+    local patBtn
+
+    local function save()
+        local findText = findBox.Text
+        local replText = replBox.Text
+        if findText == "" then
+            log("Find is empty - nothing to save.", "warn")
+            return
+        end
+        local rule = {
+            id = "U" .. tostring(os.time()) .. tostring(math.random(100, 999)),
+            name = "#" .. tostring(next_user_rule_num()),
+            pattern = findText,
+            replacement = replText,
+            kind = patternMode and "pattern" or "literal",
+            enabled = true,
+            builtin = false,
+            hits = 0,
+        }
+        State.rules[#State.rules + 1] = rule
+        save_rules()
+        log('Rule ' .. rule.name .. ' added: "' .. shorten(findText, 70) .. '" -> "' .. shorten(replText, 70) .. '"', "ok")
+        UI.update_counts()
+        UI.refresh_rules_list()
+        destroy_screen("Editor")
+        State.ui.editorGui = nil
+    end
+
+    button(win, "Save Rule", UDim2.new(0, 530, 0, 372), UDim2.new(0, 92, 0, 30), THEME.green, save, { textSize = 13 })
+    button(win, "Cancel", UDim2.new(0, 628, 0, 372), UDim2.new(0, 58, 0, 30), THEME.red, function()
+        destroy_screen("Editor")
+        State.ui.editorGui = nil
+    end, { textSize = 13 })
+
+    patBtn = button(win, patternMode and "Pattern: ON" or "Pattern: OFF", UDim2.new(0, 16, 0, 416), UDim2.new(0, 116, 0, 24), patternMode and THEME.purpleDark or THEME.panel2, function()
+        patternMode = not patternMode
+        patBtn.Text = patternMode and "Pattern: ON" or "Pattern: OFF"
+        set_button_color(patBtn, patternMode and THEME.purpleDark or THEME.panel2)
+    end, { textSize = 12 })
+    label(win, "OFF = literal find/replace. ON = Lua pattern (replacement may use %1 captures).", UDim2.new(0, 142, 0, 420), UDim2.new(0, 540, 0, 16), THEME.muted, FONT_BODY, 11)
+
+    button(win, "Auto-Fix", UDim2.new(0, 16, 0, 444), UDim2.new(0, 84, 0, 22), THEME.blue, function()
+        local f, r = RuleEngine.suggest(original)
+        if #f > 1000 then f = f:sub(1, 1000) end
+        if #r > 1000 then r = r:sub(1, 1000) end
+        findBox.Text = f
+        replBox.Text = r
+        patternMode = false
+        patBtn.Text = "Pattern: OFF"
+        set_button_color(patBtn, THEME.panel2)
+    end, { textSize = 12 })
+    label(win, "Auto-Fix fills Find/Replace with the smart-heal edit for this response.", UDim2.new(0, 108, 0, 447), UDim2.new(0, 580, 0, 16), THEME.muted, FONT_BODY, 11)
+
+    draggable(win, win)
+end
+
+UI.reset_builtins = function()
+    local fresh = RuleEngine.builtin_rules()
+    local savedHits = {}
+    local userRules = {}
+    for _, r in ipairs(State.rules) do
+        if r.builtin then
+            savedHits[r.name] = r.hits or 0
+        else
+            userRules[#userRules + 1] = r
+        end
+    end
+    local merged = {}
+    for _, r in ipairs(fresh) do
+        r.hits = savedHits[r.name] or 0
+        merged[#merged + 1] = r
+    end
+    for _, u in ipairs(userRules) do
+        merged[#merged + 1] = u
+    end
+    State.rules = merged
+    save_rules()
+    UI.update_counts()
+    UI.refresh_rules_list()
+    log("Built-in rules reset.", "ok")
+end
+
+UI.refresh_rules_list = function()
+    local list = State.ui and State.ui.rulesList
+    if not list then return end
+    for _, ch in ipairs(list:GetChildren()) do ch:Destroy() end
+
+    local y = 0
+    local rowH = 54
+    for _, rule in ipairs(State.rules) do
+        local row = Instance.new("Frame")
+        row.BackgroundColor3 = THEME.panel
+        row.BorderSizePixel = 0
+        row.Position = UDim2.new(0, 0, 0, y)
+        row.Size = UDim2.new(1, -6, 0, rowH - 6)
+        row.Parent = list
+        local rc = Instance.new("UICorner")
+        rc.CornerRadius = UDim.new(0, 12)
+        rc.Parent = row
+        local rs = Instance.new("UIStroke")
+        rs.Color = THEME.stroke
+        rs.Thickness = 1
+        rs.Parent = row
+
+        local delW, editW, togW = 54, 46, 46
+        local xDel = 1
+        local xEdit = -(8 + delW + 6 + editW)
+        local xTog = -(8 + delW + 6 + editW + 6 + togW)
+        local textW = xTog - 10
+
+        local prefix = rule.builtin and "[BUILTIN] " or "[USER]    "
+        local line1 = prefix .. tostring(rule.name) .. "   " .. tostring(rule.pattern) .. "  ->  " .. tostring(rule.replacement)
+        local l1 = label(row, line1, UDim2.new(0, 10, 0, 4), UDim2.new(1, textW, 0, 18), THEME.text, Enum.Font.Code, 12)
+        l1.TextTruncate = Enum.TextTruncate.AtEnd
+
+        local line2 = string.format("hits: %s   %s   mode: %s", tostring(rule.hits or 0), rule.enabled and "active" or "disabled", tostring(rule.kind))
+        label(row, line2, UDim2.new(0, 10, 0, 24), UDim2.new(1, textW, 0, 14), THEME.muted, FONT_BODY, 11)
+
+        local tog = button(row, rule.enabled and "ON" or "OFF", UDim2.new(xTog, 0, 0, 11), UDim2.new(0, togW, 0, 26), rule.enabled and THEME.green or THEME.panel2, nil, { textSize = 12, radius = 5 })
+        tog.MouseButton1Click:Connect(function()
+            rule.enabled = not rule.enabled
+            tog.Text = rule.enabled and "ON" or "OFF"
+            set_button_color(tog, rule.enabled and THEME.green or THEME.panel2)
+            save_rules()
+            UI.update_counts()
+        end)
+
+        button(row, "Edit", UDim2.new(xEdit, 0, 0, 11), UDim2.new(0, editW, 0, 26), THEME.blue, function()
+            UI.open_rule_form(rule)
+        end, { textSize = 12, radius = 5 })
+
+        button(row, "Delete", UDim2.new(xDel, 0, 0, 11), UDim2.new(0, delW, 0, 26), THEME.red, function()
+            for i, r in ipairs(State.rules) do
+                if r == rule then
+                    table.remove(State.rules, i)
+                    break
+                end
+            end
+            save_rules()
+            UI.update_counts()
+            UI.refresh_rules_list()
+            log("Rule deleted: " .. tostring(rule.name), "info")
+        end, { textSize = 12, radius = 5 })
+
+        y = y + rowH
+    end
+    list.CanvasSize = UDim2.new(0, 0, 0, y + 4)
+    if #State.rules == 0 then
+        label(list, "No rules. Click Add Rule.", UDim2.new(0, 10, 0, 10), UDim2.new(1, -20, 0, 20), THEME.muted, FONT_BODY, 13)
+    end
+end
+
+UI.open_rules = function()
+    if State.ui.rulesGui then
+        focus_screen(State.ui.rulesGui)
+        UI.refresh_rules_list()
+        return
+    end
+    local sg, win = new_screen("Rules", UDim2.new(0, 320, 0, 70), UDim2.new(0, 720, 0, 524))
+    State.ui.rulesGui = sg
+
+    label(win, "Modifies", UDim2.new(0, 16, 0, 8), UDim2.new(0, 120, 0, 22), THEME.text, FONT_TITLE, 15)
+    button(win, "Add Rule", UDim2.new(1, -214, 0, 7), UDim2.new(0, 78, 0, 24), THEME.purple, function()
+        UI.open_editor(0, { add = true, patternMode = true })
+    end, { textSize = 12, radius = 5 })
+    button(win, "Reset Builtins", UDim2.new(1, -130, 0, 7), UDim2.new(0, 86, 0, 24), THEME.panel2, function()
+        UI.reset_builtins()
+    end, { textSize = 11, radius = 5 })
+    button(win, "X", UDim2.new(1, -38, 0, 7), UDim2.new(0, 26, 0, 24), THEME.red, function()
+        destroy_screen("Rules")
+        State.ui.rulesGui = nil
+        State.ui.rulesList = nil
+    end, { textSize = 12, radius = 5, textColor = Color3.new(1, 1, 1) })
+
+    local list = Instance.new("ScrollingFrame")
+    list.Name = "RuleList"
+    list.BackgroundTransparency = 1
+    list.BorderSizePixel = 0
+    list.Position = UDim2.new(0, 10, 0, 40)
+    list.Size = UDim2.new(1, -20, 0, 418)
+    list.CanvasSize = UDim2.new(0, 0, 0, 0)
+    list.ScrollBarThickness = 4
+    list.ScrollBarImageColor3 = THEME.stroke
+    list.Parent = win
+    State.ui.rulesList = list
+
+    local function settings_toggle(x, text, key)
+        local b = button(win, "", UDim2.new(0, x, 0, 474), UDim2.new(0, 220, 0, 28), THEME.panel2, nil, { textSize = 12 })
+        local function paint()
+            local on = State.settings[key]
+            b.Text = text .. ": " .. (on and "ON" or "OFF")
+            set_button_color(b, on and THEME.purpleDark or THEME.panel2)
+        end
+        b.MouseButton1Click:Connect(function()
+            State.settings[key] = not State.settings[key]
+            paint()
+            save_rules()
+        end)
+        paint()
+    end
+    settings_toggle(14, "Force 200 on edit", "force200")
+    settings_toggle(240, "Smart heal", "smart")
+    settings_toggle(466, "URL e= spoof", "spoofUrl")
+
+    draggable(win, win)
+    UI.refresh_rules_list()
+end
+
+UI.open_rule_form = function(rule)
+    destroy_screen("RuleForm")
+    local isEdit = rule ~= nil
+    local sg, win = new_screen("RuleForm", UDim2.new(0, 380, 0, 170), UDim2.new(0, 520, 0, 320))
+    State.ui.ruleFormGui = sg
+
+    label(win, isEdit and ("Edit Rule  " .. tostring(rule.name)) or "Add Rule", UDim2.new(0, 16, 0, 8), UDim2.new(0, 360, 0, 22), THEME.text, FONT_TITLE, 15)
+    button(win, "X", UDim2.new(1, -38, 0, 7), UDim2.new(0, 26, 0, 24), THEME.red, function()
+        destroy_screen("RuleForm")
+        State.ui.ruleFormGui = nil
+    end, { textSize = 12, radius = 5, textColor = Color3.new(1, 1, 1) })
+
+    label(win, "Name", UDim2.new(0, 16, 0, 42), UDim2.new(0, 80, 0, 14), THEME.muted, FONT_BODY, 11)
+    local nameBox = textbox(win, isEdit and tostring(rule.name) or "", UDim2.new(0, 16, 0, 58), UDim2.new(0, 488, 0, 28), "blank = next #n", false, Enum.Font.Code)
+
+    label(win, "Find (literal text, or Lua pattern when Pattern is ON)", UDim2.new(0, 16, 0, 94), UDim2.new(0, 430, 0, 14), THEME.muted, FONT_BODY, 11)
+    local findBox = textbox(win, isEdit and tostring(rule.pattern) or "", UDim2.new(0, 16, 0, 110), UDim2.new(0, 488, 0, 60), "false", true, Enum.Font.Code)
+
+    label(win, "Replace", UDim2.new(0, 16, 0, 178), UDim2.new(0, 80, 0, 14), THEME.muted, FONT_BODY, 11)
+    local replBox = textbox(win, isEdit and tostring(rule.replacement) or "", UDim2.new(0, 16, 0, 194), UDim2.new(0, 488, 0, 44), "true", true, Enum.Font.Code)
+
+    local patternMode
+    if isEdit then
+        patternMode = rule.kind == "pattern"
+    else
+        patternMode = true
+    end
+    local patBtn
+
+    patBtn = button(win, patternMode and "Pattern: ON" or "Pattern: OFF", UDim2.new(0, 16, 0, 258), UDim2.new(0, 116, 0, 26), patternMode and THEME.purpleDark or THEME.panel2, function()
+        patternMode = not patternMode
+        patBtn.Text = patternMode and "Pattern: ON" or "Pattern: OFF"
+        set_button_color(patBtn, patternMode and THEME.purpleDark or THEME.panel2)
+    end, { textSize = 12 })
+
+    button(win, "Save", UDim2.new(0, 330, 0, 258), UDim2.new(0, 82, 0, 26), THEME.green, function()
+        local pattern = findBox.Text
+        if pattern == "" then
+            log("Rule pattern is empty.", "warn")
+            return
+        end
+        local repl = replBox.Text
+        local nm = nameBox.Text
+        if nm == "" then nm = "#" .. tostring(next_user_rule_num()) end
+        local kind = patternMode and "pattern" or "literal"
+        if isEdit then
+            rule.name = nm
+            rule.pattern = pattern
+            rule.replacement = repl
+            rule.kind = kind
+            log('Rule updated: "' .. shorten(nm, 40) .. '"', "ok")
+        else
+            State.rules[#State.rules + 1] = {
+                id = "U" .. tostring(os.time()) .. tostring(math.random(100, 999)),
+                name = nm,
+                pattern = pattern,
+                replacement = repl,
+                kind = kind,
+                enabled = true,
+                builtin = false,
+                hits = 0,
+            }
+            log('Rule added: "' .. shorten(pattern, 70) .. '" -> "' .. shorten(repl, 70) .. '"', "ok")
+        end
+        save_rules()
+        UI.update_counts()
+        UI.refresh_rules_list()
+        destroy_screen("RuleForm")
+        State.ui.ruleFormGui = nil
+    end, { textSize = 13 })
+
+    button(win, "Cancel", UDim2.new(0, 418, 0, 258), UDim2.new(0, 86, 0, 26), THEME.red, function()
+        destroy_screen("RuleForm")
+        State.ui.ruleFormGui = nil
+    end, { textSize = 13 })
+
+    draggable(win, win)
+end
+
+UI.open_source = function(url, src)
+    destroy_screen("Source")
+    local sg, win = new_screen("Source", UDim2.new(0, 140, 0, 60), UDim2.new(0, 760, 0, 560))
+    State.ui.sourceGui = sg
+
+    local heading = label(win, "Source - " .. shorten(url, 90), UDim2.new(0, 16, 0, 8), UDim2.new(1, -130, 0, 22), THEME.text, FONT_TITLE, 14)
+    heading.TextTruncate = Enum.TextTruncate.AtEnd
+    local box
+    button(win, "Copy", UDim2.new(1, -100, 0, 7), UDim2.new(0, 48, 0, 24), THEME.panel2, function()
+        local ok = pcall(function() setclipboard(box.Text) end)
+        if ok then log("Source copied to clipboard", "ok") end
+    end, { textSize = 12, radius = 5 })
+    button(win, "X", UDim2.new(1, -46, 0, 7), UDim2.new(0, 32, 0, 24), THEME.red, function()
+        destroy_screen("Source")
+        State.ui.sourceGui = nil
+    end, { textSize = 12, radius = 5, textColor = Color3.new(1, 1, 1) })
+
+    box = textbox(win, tostring(src or ""):sub(1, 400000), UDim2.new(0, 12, 0, 40), UDim2.new(1, -24, 1, -52), "(source)", true, Enum.Font.Code)
+    box.TextEditable = false
+    box.TextSize = 12
+    draggable(win, win)
+end
+
+-- ===========================================================================
+-- AUTO-CRACK / UI WATCHER / LOAD & WATCH
+-- ===========================================================================
+
+local Bot = {}
+
+local KEY_HINTS = { "key", "licen", "token", "serial", "redeem", "authentication" }
+local KEY_LABEL_HINTS = { "key", "licen", "token", "serial", "redeem", "authentication", "sign in" }
+local BTN_HINTS = { "verify", "confirm", "unlock", "validate", "submit", "activate", "redeem", "continue", "claim", "login", "sign in", "check" }
+local STRONG_BTN_HINTS = { "verify", "confirm", "unlock", "validate", "submit", "activate", "redeem" }
+local function rand_str(alphabet, n)
+    local out = {}
+    for i = 1, n do
+        local idx = math.random(1, #alphabet)
+        out[i] = alphabet:sub(idx, idx)
+    end
+    return table.concat(out)
+end
+
+-- Key providers hand out long random tokens (UUID / 32-64 hex / grouped).
+-- Hubs often reject short strings client-side before any HTTP call, so the
+-- rotation tries short words first, then long-format candidates.
+local function build_candidates()
+    local hex = "0123456789abcdef"
+    local HEX = "0123456789ABCDEF"
+    local an = "abcdefghijklmnopqrstuvwxyz0123456789"
+    local AN = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    local function grouped(alphabet, groups, size)
+        local parts = {}
+        for i = 1, groups do parts[i] = rand_str(alphabet, size) end
+        return table.concat(parts, "-")
+    end
+    return {
+        "test",
+        "free",
+        "premium",
+        "Real",
+        rand_str(hex, 8) .. "-" .. rand_str(hex, 4) .. "-" .. rand_str(hex, 4) .. "-" .. rand_str(hex, 4) .. "-" .. rand_str(hex, 12),
+        rand_str(hex, 32),
+        rand_str(hex, 64),
+        grouped(AN, 4, 4),
+        "NASSA-" .. rand_str(HEX, 16),
+        rand_str(an, 24),
+        rand_str(hex, 40),
+        "NASSAHUB-" .. rand_str(HEX, 12),
+        "00000000-0000-0000-0000-000000000000",
+        rand_str(hex, 16),
+        grouped(an, 5, 5),
+    }
+end
+local CANDIDATES = build_candidates()
+
+local function has_hint(text, hints)
+    if not text or text == "" then return false end
+    text = tostring(text):lower()
+    for _, h in ipairs(hints) do
+        if text:find(h, 1, true) then return true end
+    end
+    return false
+end
+
+local function is_ours(obj)
+    local cur = obj
+    local guard = 0
+    while cur and cur ~= HUI and cur ~= CoreGui and guard < 40 do
+        guard = guard + 1
+        local nm = cur.Name
+        if type(nm) == "string" and nm:sub(1, 12) == "HttpModifier" then return true end
+        cur = cur.Parent
+    end
+    return false
+end
+
+-- Roblox's own CoreGui trees: EmotesMenu has a "MouseUnlock" button and the
+-- chat box placeholder says "...press / to chat" with "key" in it. Scanning
+-- those made the bot latch onto MouseUnlock before the hub UI even existed.
+local ROBLOX_UI_ROOTS = {
+    RobloxGui = true, ExperienceChat = true, EmotesMenu = true, TouchGui = true,
+    Chat = true, PlayerList = true, TopBarApp = true, ControlFrame = true,
+    BubbleChat = true, ChatWindow = true, InExperienceDetailsPromptApp = true,
+    PurchasePromptApp = true, PublishAssetPromptApp = true, AvatarEditorPromptsApp = true,
+    PerformanceStats = true, RespawnDialog = true,
+}
+
+local function is_roblox_ui(obj)
+    local cur = obj
+    local guard = 0
+    while cur and guard < 40 do
+        guard = guard + 1
+        local nm = cur.Name
+        if type(nm) == "string" and ROBLOX_UI_ROOTS[nm] then return true end
+        if cur == CoreGui or cur == HUI then return false end
+        cur = cur.Parent
+    end
+    return false
+end
+
+local function class_of(obj)
+    local cls
+    pcall(function() cls = obj.ClassName end)
+    return cls
+end
+
+local function screen_of(obj)
+    local cur = obj
+    for _ = 1, 12 do
+        if not cur then break end
+        if class_of(cur) == "ScreenGui" then return cur end
+        local ok, p = pcall(function() return cur.Parent end)
+        if not ok then break end
+        cur = p
+    end
+    return nil
+end
+
+-- Every place a hub can hide its key panel: the hidden container we got at
+-- boot, a fresh gethui() result, get_hidden_gui(), CoreGui, PlayerGui.
+local function scan_roots()
+    local roots = {}
+    local seen = {}
+    local function add(root)
+        if root ~= nil and not seen[root] then
+            seen[root] = true
+            roots[#roots + 1] = root
+        end
+    end
+    add(HUI)
+    if type(gethui) == "function" then
+        pcall(function() add(gethui()) end)
+    end
+    if type(get_hidden_gui) == "function" then
+        pcall(function() add(get_hidden_gui()) end)
+    end
+    add(CoreGui)
+    local LocalPlayer = game:GetService("Players").LocalPlayer
+    local pg
+    pcall(function() pg = LocalPlayer:FindFirstChild("PlayerGui") end)
+    add(pg)
+    return roots
+end
+
+-- Walks every root flat via GetDescendants() (no depth limit, no shared node
+-- budget that PlayerGui's own HUD could exhaust before CoreGui/gethui are
+-- reached). Collects key boxes and candidate buttons.
+-- Returns: boxes, buttons, nodesVisited.
+Bot.scan = function()
+    local boxesHint, boxesAll, btnStrong, btnWeak = {}, {}, {}, {}
+    local keyScreens = {}
+    local seen = {}
+    local visited = 0
+
+    local function consider(obj)
+        if seen[obj] then return end
+        seen[obj] = true
+        if is_roblox_ui(obj) then return end
+        local cls = class_of(obj)
+        if cls ~= "TextBox" and cls ~= "TextButton" and cls ~= "ImageButton" and cls ~= "TextLabel" then return end
+        if obj.Visible == false then return end
+
+        if cls == "TextBox" then
+            boxesAll[#boxesAll + 1] = obj
+            local hint = tostring(obj.Name or "") .. " " .. tostring(obj.PlaceholderText or "")
+            local anc = obj.Parent
+            for _ = 1, 3 do
+                if not anc then break end
+                hint = hint .. " " .. tostring(anc.Name or "")
+                anc = anc.Parent
+            end
+            if has_hint(hint, KEY_HINTS) then
+                boxesHint[#boxesHint + 1] = obj
+            end
+        elseif cls == "TextButton" or cls == "ImageButton" then
+            local txt = ""
+            if cls == "TextButton" then txt = tostring(obj.Text or "") end
+            local hint = tostring(obj.Name or "") .. " " .. txt
+            if has_hint(hint, STRONG_BTN_HINTS) then
+                btnStrong[#btnStrong + 1] = obj
+            elseif has_hint(hint, BTN_HINTS) then
+                btnWeak[#btnWeak + 1] = obj
+            end
+        else
+            local txt = obj.Text
+            if type(txt) == "string" and #txt > 0 and #txt < 80 and has_hint(txt, KEY_LABEL_HINTS) then
+                local scr = screen_of(obj)
+                if scr then keyScreens[scr] = true end
+            end
+        end
+    end
+
+    local roots = scan_roots()
+    for _, root in ipairs(roots) do
+        local ok, list = pcall(function() return root:GetDescendants() end)
+        if ok and type(list) == "table" then
+            local cap = 0
+            for _, obj in ipairs(list) do
+                cap = cap + 1
+                if cap > 30000 then break end
+                if not is_ours(obj) then
+                    visited = visited + 1
+                    pcall(consider, obj)
+                end
+            end
+        end
+    end
+
+    -- Boxes: hinted boxes first. If the panel uses generic names ("TextBox"),
+    -- fall back to visible boxes on a screen whose labels mention keys/licenses,
+    -- or any visible box when a candidate button is present.
+    local boxes = boxesHint
+    if #boxes == 0 and #boxesAll > 0 then
+        local fromKeyScreens = {}
+        for _, b in ipairs(boxesAll) do
+            local scr = screen_of(b)
+            if scr and keyScreens[scr] then
+                fromKeyScreens[#fromKeyScreens + 1] = b
+            end
+        end
+        if #fromKeyScreens > 0 then
+            boxes = fromKeyScreens
+        elseif #btnStrong + #btnWeak > 0 or next(keyScreens) ~= nil then
+            boxes = boxesAll
+        end
+    end
+
+    -- Buttons: strong hints first; weak hints (Continue, Submit, ...) only when
+    -- they sit on a key screen or when a key box was found.
+    local buttons = {}
+    for _, b in ipairs(btnStrong) do buttons[#buttons + 1] = b end
+    for _, b in ipairs(btnWeak) do
+        local scr = screen_of(b)
+        if #boxes > 0 or (scr and keyScreens[scr]) then
+            buttons[#buttons + 1] = b
+        end
+    end
+
+    local keyScreenCount = 0
+    for _ in pairs(keyScreens) do keyScreenCount = keyScreenCount + 1 end
+    State.bot.scanStats = {
+        roots = #roots,
+        visited = visited,
+        boxesAll = #boxesAll,
+        boxesHint = #boxesHint,
+        strong = #btnStrong,
+        weak = #btnWeak,
+        keyScreens = keyScreenCount,
+    }
+
+    return boxes, buttons, visited
+end
+
+local seen_labels = {}
+
+Bot.inspect_labels = function()
+    for _, root in ipairs(scan_roots()) do
+        local ok, list = pcall(function() return root:GetDescendants() end)
+        if ok and type(list) == "table" then
+            local cap = 0
+            for _, obj in ipairs(list) do
+                cap = cap + 1
+                if cap > 30000 then break end
+                if not is_ours(obj) then
+                    local cls = class_of(obj)
+                    if cls == "TextLabel" or cls == "TextButton" then
+                        local txt = nil
+                        pcall(function() txt = obj.Text end)
+                        if type(txt) == "string" and #txt > 0 and #txt < 120 then
+                            local low = txt:lower()
+                            if low:find("invalid") or low:find("expired") or low:find("wrong")
+                                or low:find("checking") or low:find("verif") or low:find("key valid")
+                                or low:find("not a valid") or low:find("banned") or low:find("not supported") then
+                                local okp, path = pcall(function() return obj:GetFullName() end)
+                                path = tostring(okp and path or "?")
+                                if seen_labels[path] ~= txt then
+                                    seen_labels[path] = txt
+                                    log('UI_TEXT: ' .. path .. ' : "' .. txt .. '"', "info")
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+Bot.inject_candidate = function()
+    local boxes = State.bot.boxes or {}
+    if #boxes == 0 then return nil end
+
+    local candidate
+    -- first click: keep whatever the user already typed into the box
+    if State.bot.clicks == 0 then
+        local existing = ""
+        pcall(function() existing = tostring(boxes[1].Text or "") end)
+        if existing ~= "" then candidate = existing end
+    end
+    if not candidate then
+        candidate = CANDIDATES[(State.bot.clicks % #CANDIDATES) + 1]
+    end
+
+    for _, box in ipairs(boxes) do
+        pcall(function()
+            if box and box.Parent then box.Text = candidate end
+        end)
+    end
+    log('Injected key candidate: "' .. shorten(tostring(candidate), 30) .. '" (len ' .. tostring(#tostring(candidate)) .. ')', "info")
+    return candidate
+end
+
+Bot.click = function(btn)
+    if not btn or not btn.Parent then return false end
+    if type(firesignal) == "function" then
+        -- Real clicks raise both Activated and MouseButton1Click; scripts
+        -- listen to either one (ScriptFarmer uses .Activated).
+        local fired = false
+        for _, sigName in ipairs({ "Activated", "MouseButton1Click" }) do
+            local ok = pcall(function()
+                local sig = btn[sigName]
+                if sig then firesignal(sig) end
+            end)
+            if ok then fired = true end
+        end
+        if fired then return true end
+    end
+    local ok2 = pcall(function()
+        local vim = game:GetService("VirtualInputManager")
+        local center = btn.AbsolutePosition + btn.AbsoluteSize / 2
+        local x, y = math.floor(center.X), math.floor(center.Y)
+        vim:SendMouseButtonEvent(x, y, 0, true, game, 1)
+        vim:SendMouseButtonEvent(x, y, 0, false, game, 1)
+    end)
+    return ok2
+end
+
+Bot.disconnect = function()
+    for _, c in ipairs(State.bot.conns) do
+        pcall(function() c:Disconnect() end)
+    end
+    State.bot.conns = {}
+end
+
+Bot.refresh_auto_btn = function()
+    local btn = State.ui and State.ui.autoBtn
+    if not btn then return end
+    if State.settings.autoClick then
+        btn.Text = "Auto-Crack: ON"
+        set_button_color(btn, THEME.green)
+    else
+        btn.Text = "Auto-Crack: OFF"
+        set_button_color(btn, THEME.panel2)
+    end
+end
+
+Bot.toggle_auto = function()
+    State.settings.autoClick = not State.settings.autoClick
+    Bot.refresh_auto_btn()
+    save_rules()
+    if State.settings.autoClick then
+        log("Auto-Crack enabled", "ok")
+        Bot.start_watch()
+    else
+        State.bot.running = false
+        Bot.disconnect()
+        log("Auto-Crack disabled", "info")
+    end
+end
+
+Bot.start_watch = function()
+    Bot.disconnect()
+    State.bot.gen = (State.bot.gen or 0) + 1
+    local gen = State.bot.gen
+    State.bot.running = State.settings.autoClick
+    State.bot.clicks = 0
+    State.bot.target = tonumber(State.settings.targetClicks) or 12
+    State.bot.button = nil
+    State.bot.boxes = {}
+    if not State.bot.running then return end
+
+    task.spawn(function()
+        local deadline = os.clock() + 30
+        local pick, boxes, buttons, containers
+        while os.clock() < deadline and State.bot.running and State.bot.gen == gen and not pick do
+            task.wait(0.6)
+            boxes, buttons, containers = Bot.scan()
+            if #buttons > 0 then
+                for _, b in ipairs(buttons) do
+                    local txt = ""
+                    pcall(function() txt = tostring(b.Text or "") .. " " .. tostring(b.Name or "") end)
+                    if has_hint(txt, STRONG_BTN_HINTS) then
+                        pick = b
+                        break
+                    end
+                end
+                if not pick then pick = buttons[1] end
+                if pick then
+                    -- keep only key boxes on the same ScreenGui as the chosen button
+                    local pickScreen = screen_of(pick)
+                    local same = {}
+                    for _, b in ipairs(boxes or {}) do
+                        if pickScreen ~= nil and screen_of(b) == pickScreen then
+                            same[#same + 1] = b
+                        end
+                    end
+                    if #same > 0 then boxes = same end
+                    State.bot.button = pick
+                    State.bot.boxes = boxes or {}
+                end
+            end
+        end
+
+        if not pick then
+            local st = State.bot.scanStats or {}
+            log("No key UI detected within 30s. Open the key panel and hit Auto-Crack to rescan.", "warn")
+            log(string.format("Scan stats: roots=%s nodes=%s boxes=%s(hint %s) buttons=%s(strong %s) keyScreens=%s",
+                tostring(st.roots), tostring(st.visited), tostring(st.boxesAll), tostring(st.boxesHint),
+                tostring((st.strong or 0) + (st.weak or 0)), tostring(st.strong), tostring(st.keyScreens)), "warn")
+            return
+        end
+
+        log("Scanned nodes: " .. tostring(containers), "info")
+        log("Detected: " .. tostring(#buttons) .. " buttons, " .. tostring(#boxes) .. " key boxes", "info")
+        log("Attached confirm/unlock button: " .. tostring(pick:GetFullName()), "info")
+        if #boxes > 0 then
+            local boxName, boxText, boxPlaceholder = "?", "", ""
+            pcall(function()
+                boxName = boxes[1]:GetFullName()
+                boxText = tostring(boxes[1].Text or "")
+                boxPlaceholder = tostring(boxes[1].PlaceholderText or "")
+            end)
+            log('Key box: ' .. tostring(boxName) .. '  text="' .. shorten(boxText, 40) .. '" placeholder="' .. shorten(boxPlaceholder, 40) .. '"', "info")
+        else
+            log("No key box detected - clicking verify only.", "warn")
+        end
+
+        for _, b in ipairs(buttons) do
+            local conn = b.MouseButton1Click:Connect(function()
+                log("Button pressed: " .. tostring(b.Name), "info")
+            end)
+            State.bot.conns[#State.bot.conns + 1] = conn
+        end
+
+        task.wait(0.4)
+        while State.bot.running and State.bot.gen == gen and State.bot.clicks < State.bot.target do
+            local btn = State.bot.button
+            if not btn or not btn.Parent then
+                if State.bot.clicks > 0 then log("Key UI closed - target unlocked", "ok") end
+                break
+            end
+            local freshBoxes = Bot.scan()
+            if #freshBoxes > 0 then State.bot.boxes = freshBoxes end
+            Bot.inspect_labels()
+            Bot.inject_candidate()
+            State.bot.clicks = State.bot.clicks + 1
+            log("Confirm/Unlock click #" .. tostring(State.bot.clicks) .. " (" .. tostring(btn.Name) .. ")", "info")
+            Bot.click(btn)
+            task.wait(1.5)
+        end
+        if State.bot.gen == gen and State.bot.clicks >= State.bot.target then
+            log("Reached click limit (" .. tostring(State.bot.target) .. ") without the key UI closing.", "warn")
+        end
+    end)
+end
+
+-- Prepended to the target source: runs inside the target chunk's own
+-- environment and asks the bridge to hook that env (request/game/HttpService).
+local BRIDGE_PRELUDE = table.concat({
+    "do",
+    "local ok,b=pcall(function() local g=getgenv and getgenv() or nil; return (g and g.__HttpModifierBridge) or (_G and _G.__HttpModifierBridge) end)",
+    "if ok and type(b)=='function' then",
+    "local e; pcall(function() e=getfenv(1) end)",
+    "if type(e)~='table' then pcall(function() e=getfenv() end) end",
+    "if type(e)~='table' then e=_G end",
+    "pcall(b,e)",
+    "end",
+    "end",
+    "",
+}, "\n")
+
+Bot.load_and_watch = function()
+    local box = State.ui.loadBox
+    local text = (box and box.Text) or ""
+    local url = extract_url(text)
+    if not url then
+        log('No URL found in the Load box. Paste loadstring(game:HttpGet("https://..."))() or a bare URL.', "warn")
+        return
+    end
+    task.spawn(function()
+        log("Loading source: " .. shorten(url, 80), "load")
+        local src, err = fetch_url(url)
+        if type(src) ~= "string" then
+            log("Fetch failed: " .. tostring(err), "err")
+            return
+        end
+        log("Source length: " .. tostring(#src), "info")
+        local loader, cerr = loadstring(BRIDGE_PRELUDE .. src, "@http_modifier_target")
+        if type(loader) ~= "function" then
+            log("Compile error: " .. shorten(tostring(cerr), 160), "err")
+            return
+        end
+        State.loadedOnce = true
+        log("Executing target script ...", "load")
+        task.spawn(function()
+            local ok, e = pcall(loader)
+            if not ok then
+                log("Target error: " .. shorten(tostring(e), 160), "err")
+            end
+        end)
+        if State.settings.autoClick then
+            task.wait(0.15)
+            Bot.start_watch()
+        end
+    end)
+end
+
+Bot.view_source = function()
+    local box = State.ui.loadBox
+    local url = extract_url((box and box.Text) or "")
+    if not url then
+        log("No URL found in the Load box.", "warn")
+        return
+    end
+    task.spawn(function()
+        local src, err = fetch_url(url)
+        if type(src) ~= "string" then
+            log("Fetch failed: " .. tostring(err), "err")
+            return
+        end
+        log("Source fetched: " .. tostring(#src) .. " bytes", "info")
+        UI.open_source(url, src)
+    end)
+end
+
+-- ===========================================================================
+-- MAIN WINDOW
+-- ===========================================================================
+
+local function build_main()
+    -- v2.0 layout: 660x432, logo chip header, labeled loader field, pill toolbar,
+    -- mint-framed console card.
+    local sg, win = new_screen("Main", UDim2.new(0, 36, 0, 44), UDim2.new(0, 660, 0, 432))
+    State.ui.mainGui = sg
+    State.ui.mainWin = win
+
+    -- logo chip (mint -> sky gradient circle with K)
+    local logo = Instance.new("Frame")
+    logo.Name = "Logo"
+    logo.BackgroundColor3 = THEME.accent
+    logo.BorderSizePixel = 0
+    logo.Position = UDim2.new(0, 16, 0, 12)
+    logo.Size = UDim2.new(0, 30, 0, 30)
+    logo.Parent = win
+    local lc = Instance.new("UICorner")
+    lc.CornerRadius = UDim.new(0, 15)
+    lc.Parent = logo
+    local lg = Instance.new("UIGradient")
+    lg.Rotation = 45
+    lg.Color = ColorSequence.new(THEME.accent, THEME.accent2)
+    lg.Parent = logo
+    local logoText = label(logo, "K", UDim2.new(0, 0, 0, 0), UDim2.new(1, 0, 1, 0), Color3.fromRGB(10, 22, 26), FONT_TITLE, 17, Enum.TextXAlignment.Center)
+    logoText.ZIndex = 2
+
+    label(win, "HTTP Key Cracker", UDim2.new(0, 56, 0, 10), UDim2.new(0, 170, 0, 22), THEME.text, FONT_TITLE, 18)
+    label(win, "v" .. State.version, UDim2.new(0, 56, 0, 28), UDim2.new(0, 120, 0, 14), THEME.muted, FONT_BODY, 11)
+
+    local creditLbl = label(win, CREDIT, UDim2.new(1, -290, 0, 18), UDim2.new(0, 240, 0, 18), THEME.accent, FONT_UI, 12, Enum.TextXAlignment.Right)
+    creditLbl.Name = "CreditLabel"
+    button(win, "x", UDim2.new(1, -40, 0, 12), UDim2.new(0, 26, 0, 26), THEME.panel2, function()
+        sg.Enabled = false
+    end, { textSize = 13, textColor = THEME.muted })
+
+    -- loader field with small caption
+    local loadGroup = Instance.new("Frame")
+    loadGroup.Name = "LoaderCard"
+    loadGroup.BackgroundColor3 = THEME.panel
+    loadGroup.BorderSizePixel = 0
+    loadGroup.Position = UDim2.new(0, 14, 0, 54)
+    loadGroup.Size = UDim2.new(1, -28, 0, 72)
+    loadGroup.Parent = win
+    local lgc = Instance.new("UICorner")
+    lgc.CornerRadius = UDim.new(0, 14)
+    lgc.Parent = loadGroup
+    local lgs = Instance.new("UIStroke")
+    lgs.Color = THEME.stroke
+    lgs.Thickness = 1
+    lgs.Parent = loadGroup
+    label(loadGroup, "LOADER / TARGET URL", UDim2.new(0, 12, 0, 5), UDim2.new(0, 260, 0, 14), THEME.accent, FONT_UI, 10)
+    local loadBox = textbox(loadGroup, "", UDim2.new(0, 8, 0, 21), UDim2.new(1, -16, 0, 44), 'loadstring(game:HttpGet("https://..."))()  -  paste loader or URL', true, Enum.Font.Code)
+    loadBox.TextSize = 12
+    State.ui.loadBox = loadBox
+
+    -- pill toolbar
+    local bx = 14
+    local by, bh = 136, 30
+    button(win, "Load & Watch", UDim2.new(0, bx, 0, by), UDim2.new(0, 128, 0, bh), THEME.purple, function() Bot.load_and_watch() end, { name = "LoadWatchButton", textSize = 13 })
+    bx = bx + 128 + 8
+    button(win, "View Source", UDim2.new(0, bx, 0, by), UDim2.new(0, 104, 0, bh), THEME.blue, function() Bot.view_source() end, { name = "ViewSourceButton", textSize = 13 })
+    bx = bx + 104 + 8
+    button(win, "Monitor", UDim2.new(0, bx, 0, by), UDim2.new(0, 92, 0, bh), THEME.blue, function() UI.open_monitor() end, { name = "MonitorHttpButton", textSize = 13 })
+    bx = bx + 92 + 8
+    State.ui.rulesBtn = button(win, "Modifies (0)", UDim2.new(0, bx, 0, by), UDim2.new(0, 112, 0, bh), THEME.purpleDark, function() UI.open_rules() end, { name = "ModifiesButton", textSize = 13 })
+    bx = bx + 112 + 8
+    State.ui.autoBtn = button(win, "Auto-Crack: OFF", UDim2.new(0, bx, 0, by), UDim2.new(0, 152, 0, bh), THEME.panel2, function() Bot.toggle_auto() end, { name = "AutoCrackButton", textSize = 13 })
+    Bot.refresh_auto_btn()
+
+    -- console card
+    local logCard = Instance.new("Frame")
+    logCard.Name = "ConsoleCard"
+    logCard.BackgroundColor3 = THEME.panel
+    logCard.BorderSizePixel = 0
+    logCard.Position = UDim2.new(0, 14, 0, 176)
+    logCard.Size = UDim2.new(1, -28, 0, 210)
+    logCard.Parent = win
+    local cc = Instance.new("UICorner")
+    cc.CornerRadius = UDim.new(0, 14)
+    cc.Parent = logCard
+    local cs = Instance.new("UIStroke")
+    cs.Color = THEME.stroke
+    cs.Thickness = 1
+    cs.Parent = logCard
+
+    local consoleDot = Instance.new("Frame")
+    consoleDot.BackgroundColor3 = THEME.accent
+    consoleDot.BorderSizePixel = 0
+    consoleDot.Position = UDim2.new(0, 12, 0, 9)
+    consoleDot.Size = UDim2.new(0, 7, 0, 7)
+    consoleDot.Parent = logCard
+    local cdc = Instance.new("UICorner")
+    cdc.CornerRadius = UDim.new(0, 4)
+    cdc.Parent = consoleDot
+    label(logCard, "CONSOLE", UDim2.new(0, 25, 0, 5), UDim2.new(0, 120, 0, 15), THEME.muted, FONT_UI, 10)
+
+    local logFrame = Instance.new("ScrollingFrame")
+    logFrame.Name = "LogPane"
+    logFrame.BackgroundTransparency = 1
+    logFrame.BorderSizePixel = 0
+    logFrame.Position = UDim2.new(0, 4, 0, 24)
+    logFrame.Size = UDim2.new(1, -8, 1, -28)
+    logFrame.CanvasSize = UDim2.new(0, 0, 0, 26)
+    logFrame.ScrollBarThickness = 3
+    logFrame.ScrollBarImageColor3 = THEME.stroke
+    logFrame.Parent = logCard
+    State.ui.logPaneH = 182
+
+    local clearBtn = button(logCard, "Clear", UDim2.new(1, -56, 0, 5), UDim2.new(0, 46, 0, 18), THEME.panel2, function()
+        UI.clear_log()
+    end, { name = "LogClearButton", textSize = 10, radius = 4 })
+    clearBtn.ZIndex = 2
+
+    State.ui.logPane = logFrame
+    State.ui.logRows = {}
+    State.ui.logRowY = 4
+
+    State.ui.footer = label(win, "", UDim2.new(0, 18, 0, 400), UDim2.new(1, -36, 0, 16), THEME.muted, FONT_BODY, 11)
+
+    draggable(win, win)
+end
+
+-- ===========================================================================
+-- EXECUTOR SPOOF / BOOT
+-- ===========================================================================
+
+local function install_spoof()
+    local spoof = function() return "Real", "1.0" end
+    local installed = 0
+    local seenEnv = {}
+    for _, tbl in ipairs({ GENV, ENV, _G }) do
+        if type(tbl) == "table" and not seenEnv[tbl] then
+            seenEnv[tbl] = true
+            local had = false
+            for _, name in ipairs({ "identifyexecutor", "getexecutorname", "getexecutor" }) do
+                local ok, orig = pcall(function() return tbl[name] end)
+                if ok and type(orig) == "function" then had = true end
+                local set = pcall(rawset, tbl, name, spoof)
+                if not set then
+                    pcall(function() tbl[name] = spoof end)
+                end
+            end
+            if had then installed = installed + 1 end
+        end
+    end
+    if installed > 0 then
+        log("Executor spoof installed (identifyexecutor -> Real, 1.0)", "ok")
+    else
+        log("Executor spoof: identifyexecutor not found (skipped)", "warn")
+    end
+    return installed
+end
+
+State.ui = UI
+load_rules()
+-- Auto-Crack always starts OFF on every execution (saved toggle ignored)
+State.settings.autoClick = false
+State.bot.running = false
+
+for _, name in ipairs({ "Main", "Monitor", "Editor", "Rules", "RuleForm", "Source" }) do
+    destroy_screen(name)
+end
+
+build_main()
+UI.update_counts()
+
+log("Ready (v" .. State.version .. "). Paste a loader in the Load box -> Load & Watch -> Monitor HTTP.", "info")
+install_spoof()
+local hookCount = install_hooks()
+if hookCount > 0 then
+    log("HTTP hooks installed: " .. tostring(hookCount) .. " (" .. table.concat(State.hooks, ", ") .. ")", "ok")
+else
+    log("No HTTP hooks installed - executor may block global assignment. Monitor will stay empty.", "warn")
+end
+if State.metaHook then
+    log("Metatable hooks active (__index + __namecall, optimized fast-path)", "ok")
+else
+    log("Hook mode: direct field hooks", "ok")
+end
+
+-- expose the env bridge for the Load & Watch prelude
+for _, tbl in ipairs({ GENV, ENV, _G }) do
+    if type(tbl) == "table" then
+        pcall(rawset, tbl, "__HttpModifierBridge", install_in_env)
+    end
+end
+
+UI.update_counts()
+
+State.teardown = function()
+    restore_hooks()
+    Bot.disconnect()
+    for _, c in ipairs(State.inputConns) do
+        pcall(function() c:Disconnect() end)
+    end
+    State.inputConns = {}
+end
+
+pcall(function()
+    local conn = UserInputService.InputBegan:Connect(function(input, processed)
+        if processed then return end
+        if input.KeyCode == Enum.KeyCode.F8 and State.ui.mainGui then
+            State.ui.mainGui.Enabled = not State.ui.mainGui.Enabled
+        end
+    end)
+    State.inputConns[#State.inputConns + 1] = conn
+end)
+
+-- expose the engine for other scripts / debugging
+pcall(function() GENV.HttpModifier = { State = State, RuleEngine = RuleEngine, UI = UI, Bot = Bot } end)
