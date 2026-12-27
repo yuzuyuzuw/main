@@ -1,0 +1,102 @@
+getgenv().SCRIPT_ID = "http_open"
+local HttpService = game:GetService("HttpService")
+local BASE = "https://vloxdworker.unun004113g.workers.dev"
+local SCRIPT_ID = getgenv().SCRIPT_ID
+if not SCRIPT_ID or SCRIPT_ID == "" then
+    warn("[Loader] SCRIPT_ID is missing.")
+    return
+end
+
+local function getHWID()
+    if gethwid then
+        local ok, res = pcall(gethwid)
+        if ok and type(res) == "string" and #res > 0 then return res end
+    end
+    return tostring(game:GetService("Players").LocalPlayer.UserId) .. "_fallback"
+end
+
+local reqFn = (getgenv and getgenv().request) or request or http_request or (syn and syn.request)
+if type(reqFn) ~= "function" then
+    warn("[Loader] No request function supported.")
+    return
+end
+
+local function postJson(path, tbl)
+    local res = reqFn({
+        Url = BASE .. path,
+        Method = "POST",
+        Headers = { ["Content-Type"] = "application/json" },
+        Body = HttpService:JSONEncode(tbl)
+    })
+    if not res or not res.Body then return nil, 0 end
+    local ok, decoded = pcall(function() return HttpService:JSONDecode(res.Body) end)
+    if not ok then return nil, res.StatusCode or 0 end
+    return decoded, res.StatusCode or 0
+end
+
+local function xorDecrypt(byteArr, key)
+    local chars = {}
+    local klen = #key
+    local prev = bit32.bxor(string.byte(key, 1), bit32.band(klen, 255))
+
+    for i = 1, #byteArr do
+        local idx0 = i - 1
+        local k1 = string.byte(key, (idx0 % klen) + 1)
+        local k2 = string.byte(key, (((idx0 * 7) + 3) % klen) + 1)
+        local mix = bit32.band((idx0 * 13) + k2, 255)
+
+        local c = byteArr[i]
+        local shifted = bit32.bxor(c, k1, prev)
+        local plain = (shifted - mix) % 256
+
+        chars[i] = string.char(plain)
+        prev = bit32.band(c + k1 + idx0, 255)
+    end
+    return table.concat(chars)
+end
+
+local hwid = getHWID()
+local placeId = tostring(game.PlaceId)
+
+local initData, initCode = postJson("/init", {
+    scriptId = SCRIPT_ID,
+    placeId = placeId,
+    hwid = hwid
+})
+if initCode ~= 200 or not initData or not initData.ok then
+    warn("[Loader] Init failed:", initData and initData.error or initCode)
+    return
+end
+
+local sessionId = initData.sessionId
+local currentSeed = initData.seed
+local totalStages = initData.totalStages
+local chunks = {}
+
+for step = 1, totalStages do
+    local stData, stCode = postJson("/stage", {
+        sessionId = sessionId,
+        scriptId = SCRIPT_ID,
+        placeId = placeId,
+        hwid = hwid,
+        seed = currentSeed
+    })
+    if stCode ~= 200 or not stData or not stData.ok then
+        warn("[Loader] Stage failed at", step, stData and stData.error or stCode)
+        return
+    end
+    local plain = xorDecrypt(stData.payload, currentSeed)
+    table.insert(chunks, plain)
+    currentSeed = stData.nextSeed
+    if stData.sessionId then
+        sessionId = stData.sessionId
+    end
+end
+
+local fullCode = table.concat(chunks, "\n")
+local fn, err = loadstring(fullCode)
+if fn then
+    fn()
+else
+    warn("[Loader] Compile error:", err)
+end
