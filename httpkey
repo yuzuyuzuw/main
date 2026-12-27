@@ -1,12 +1,12 @@
 --[[
-    HTTP Modifier & Universal Key Cracker — v4.0
+    HTTP Modifier & Universal Key Cracker — v4.1
     Made with <3 by yuzu.
 
     Single-file, self-contained Luau script for Roblox executors. Runs
     straight from GitHub - no local files needed (all built-in HTTP modifier
     rules are embedded in this file):
 
-        loadstring(game:HttpGet("https://raw.githubusercontent.com/<you>/<repo>/main/HttpKeyCracker.lua"))()
+        loadstring(game:HttpGet("https://raw.githubusercontent.com/yuzuyuzuw/main/refs/heads/main/httpkey"))()
 
     Same idea as the "HTTP Modifier" tool in the reference video: it hooks
     every HTTP entry point a script can use inside the executor, logs
@@ -329,6 +329,9 @@ end
 function RuleEngine.suggest(body)
     body = tostring(body or "")
     local trimmed = body:match("^%s*(.-)%s*$") or ""
+    -- script bodies are not auto-rewritten by smart heal; don't prefill the
+    -- Find box with an entire Lua source blob
+    if RuleEngine.looks_like_code(body) then return "", "" end
     local fixed, changed = RuleEngine.apply(body, {}, { smart = true })
     if changed and fixed ~= body then return trimmed, fixed end
     local low = body:lower()
@@ -438,14 +441,35 @@ local CREDIT = "Made with <3 by yuzu"
 -- STATE
 -- ===========================================================================
 
-local STATE_KEY = "__HttpModifierState"
-local previous = GENV[STATE_KEY]
+-- Internal runtime state is kept out of getgenv() so anti-tamper scripts that
+-- enumerate getgenv() keys do not see an obvious cheat/modifier state table.
+-- Registry is preferred when available; otherwise a neutral GENV key is used.
+local STATE_REGISTRY = nil
+pcall(function()
+    if debug and debug.getregistry then
+        local reg = debug.getregistry()
+        if type(reg) == "table" then STATE_REGISTRY = reg end
+    end
+end)
+local STATE_KEY = "ui_runtime_state"
+local STATE_STORE = STATE_REGISTRY or GENV
+
+-- migrate / clean up older exposed globals from previous versions
+pcall(function()
+    local old = GENV["__HttpModifierState"]
+    if type(old) == "table" and old.teardown then pcall(old.teardown) end
+    if GENV["__HttpModifierState"] ~= nil then GENV["__HttpModifierState"] = nil end
+    if GENV["HttpModifier"] ~= nil then GENV["HttpModifier"] = nil end
+    if GENV["__HttpModifierBridge"] ~= nil then GENV["__HttpModifierBridge"] = nil end
+end)
+
+local previous = STATE_STORE[STATE_KEY]
 if previous and type(previous) == "table" and previous.teardown then
     pcall(previous.teardown)
 end
 
 local State = {
-    version = "4.0",
+    version = "4.1",
     start = os.clock(),
     logs = {},
     nextLogId = 0,
@@ -476,7 +500,7 @@ local State = {
     },
     ui = {},
 }
-GENV[STATE_KEY] = State
+STATE_STORE[STATE_KEY] = State
 
 local RULES_FILE = "http_modifier_rules.json"
 
@@ -1160,6 +1184,9 @@ local function wrap_request_async(orig)
     end
 end
 
+-- forward declaration (assigned below before hooks are installed)
+local native_newcclosure
+
 -- Hook a function stored on a plain table (getgenv(), _G, executor namespaces).
 local function hook_global_func(tbl, key, wrapper)
     if type(tbl) ~= "table" then return false end
@@ -1167,6 +1194,7 @@ local function hook_global_func(tbl, key, wrapper)
     if not ok or type(orig) ~= "function" then return false end
     if State.hookFns[orig] then return false end
     local hooked = wrapper(orig)
+    if native_newcclosure then hooked = native_newcclosure(hooked) end
     State.hookFns[hooked] = true
 
     local good = false
@@ -1196,6 +1224,7 @@ local function hook_method(target, key, wrapper)
     if not ok or type(orig) ~= "function" then return false end
     if State.hookFns[orig] then return false end
     local hooked = wrapper(orig)
+    if native_newcclosure then hooked = native_newcclosure(hooked) end
     State.hookFns[hooked] = true
 
     local good = false
@@ -1262,7 +1291,7 @@ end
 -- and old_namecall() for the executor's own internal namecalls (e.g. Xeno's
 -- request() uses HttpService:RequestInternal/:Start/JSONEncode). In that case
 -- a plain Lua closure is the correct hook.
-local function native_newcclosure(fn)
+native_newcclosure = function(fn)
     if type(newcclosure) ~= "function" then return fn end
     local ok, same = pcall(function()
         local probe = newcclosure(function() return coroutine.running() end)
@@ -1310,6 +1339,7 @@ local function install_meta_hooks()
         local ok, orig = pcall(function() return target[key] end)
         if ok and type(orig) == "function" and not State.hookFns[orig] then
             local hooked = wrapper(orig)
+            if native_newcclosure then hooked = native_newcclosure(hooked) end
             State.hookFns[hooked] = true
             map[key] = hooked
         end
@@ -1607,6 +1637,7 @@ end
 
 local UI = {}
 local guiOrder = 100
+local SCREEN_PREFIX = "UiPanel_"
 
 local function focus_screen(sg)
     if not sg then return end
@@ -1616,10 +1647,11 @@ end
 
 local function new_screen(name, pos, size)
     local sg = Instance.new("ScreenGui")
-    sg.Name = "HttpModifier_" .. name
+    sg.Name = SCREEN_PREFIX .. name
     sg.ResetOnSpawn = false
     sg.IgnoreGuiInset = true
     sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    sg:SetAttribute("UiPanelOwn", true)
     guiOrder = guiOrder + 1
     sg.DisplayOrder = guiOrder
     sg.Parent = HUI
@@ -1653,7 +1685,7 @@ local function new_screen(name, pos, size)
 end
 
 local function destroy_screen(name)
-    local full = "HttpModifier_" .. name
+    local full = SCREEN_PREFIX .. name
     local parents = { HUI }
     if CoreGui ~= HUI then parents[#parents + 1] = CoreGui end
     for _, parent in ipairs(parents) do
@@ -1782,6 +1814,7 @@ local function textbox(parent, text, pos, size, placeholder, multiline, font)
     t.TextWrapped = multiline and true or false
     t.MultiLine = multiline and true or false
     t.ClearTextOnFocus = false
+    t.ClipsDescendants = true
     t.Parent = parent
 
     local c = Instance.new("UICorner")
@@ -3052,14 +3085,14 @@ UI.open_editor = function(entryId, opts)
     if #sFind > 1000 then sFind = sFind:sub(1, 1000) end
     if #sRepl > 1000 then sRepl = sRepl:sub(1, 1000) end
 
-    label(ep, "Find:", UDim2.new(0, 26, 0, 467), UDim2.new(0, 40, 0, 14), THEME.muted, FONT_BODY, 11)
-    local findBox = textbox(ep, sFind, UDim2.new(0, 68, 0, 462), UDim2.new(0, 244, 0, 32), "e.g. false", false, Enum.Font.Code)
-    label(ep, "Replace:", UDim2.new(0, 326, 0, 467), UDim2.new(0, 56, 0, 14), THEME.muted, FONT_BODY, 11)
-    local replBox = textbox(ep, sRepl, UDim2.new(0, 386, 0, 462), UDim2.new(0, 212, 0, 32), "e.g. true", false, Enum.Font.Code)
+    label(ep, "Find:", UDim2.new(0, 24, 0, 465), UDim2.new(0, 40, 0, 14), THEME.muted, FONT_BODY, 11)
+    local findBox = textbox(ep, sFind, UDim2.new(0, 64, 0, 458), UDim2.new(1, -250, 0, 30), "e.g. false", false, Enum.Font.Code)
+    label(ep, "Replace:", UDim2.new(0, 24, 0, 503), UDim2.new(0, 60, 0, 14), THEME.muted, FONT_BODY, 11)
+    local replBox = textbox(ep, sRepl, UDim2.new(0, 90, 0, 496), UDim2.new(1, -274, 0, 30), "e.g. true", false, Enum.Font.Code)
 
     local patternMode = opts.patternMode or false
     local patBtn
-    patBtn = button(ep, patternMode and "Pattern: ON" or "Pattern: OFF", UDim2.new(0, 610, 0, 462), UDim2.new(0, 150, 0, 32), patternMode and THEME.purpleDark or THEME.panel2, function()
+    patBtn = button(ep, patternMode and "Pattern: ON" or "Pattern: OFF", UDim2.new(1, -178, 0, 458), UDim2.new(0, 154, 0, 30), patternMode and THEME.purpleDark or THEME.panel2, function()
         patternMode = not patternMode
         patBtn.Text = patternMode and "Pattern: ON" or "Pattern: OFF"
         set_button_color(patBtn, patternMode and THEME.purpleDark or THEME.panel2)
@@ -3108,7 +3141,7 @@ UI.open_editor = function(entryId, opts)
         close_editor()
     end
 
-    button(ep, "Auto-Fix", UDim2.new(0, 24, 0, 508), UDim2.new(0, 94, 0, 34), THEME.accent2, function()
+    button(ep, "Auto-Fix", UDim2.new(0, 24, 0, 534), UDim2.new(0, 94, 0, 32), THEME.accent2, function()
         local f, r = RuleEngine.suggest(original)
         if #f > 1000 then f = f:sub(1, 1000) end
         if #r > 1000 then r = r:sub(1, 1000) end
@@ -3118,9 +3151,9 @@ UI.open_editor = function(entryId, opts)
         patBtn.Text = "Pattern: OFF"
         set_button_color(patBtn, THEME.panel2)
     end, { textSize = 12, radius = 8 })
-    label(ep, "Pattern OFF = literal  ·  ON = Lua pattern (%1 allowed)   ·   Edit the body directly to infer a diff", UDim2.new(0, 128, 0, 517), UDim2.new(1, -384, 0, 16), THEME.muted, FONT_BODY, 10)
-    button(ep, "Cancel", UDim2.new(1, -244, 0, 508), UDim2.new(0, 96, 0, 34), THEME.panel2, close_editor, { textSize = 12, radius = 8 })
-    button(ep, "Save Rule", UDim2.new(1, -140, 0, 508), UDim2.new(0, 116, 0, 34), THEME.accent, save, { textSize = 12, radius = 8 })
+    label(ep, "Pattern OFF = literal  ·  ON = Lua pattern (%1 allowed)  ·  edit body to infer diff", UDim2.new(0, 128, 0, 543), UDim2.new(1, -384, 0, 14), THEME.muted, FONT_BODY, 10)
+    button(ep, "Cancel", UDim2.new(1, -244, 0, 534), UDim2.new(0, 96, 0, 32), THEME.panel2, close_editor, { textSize = 12, radius = 8 })
+    button(ep, "Save Rule", UDim2.new(1, -140, 0, 534), UDim2.new(0, 116, 0, 32), THEME.accent, save, { textSize = 12, radius = 8 })
 end
 
 UI.reset_builtins = function()
@@ -3411,17 +3444,23 @@ UI.unload = function()
     for _, parent in ipairs(parents) do
         pcall(function()
             for _, ch in ipairs(parent:GetChildren()) do
-                if type(ch.Name) == "string" and ch.Name:sub(1, 12) == "HttpModifier" then
+                if type(ch.Name) == "string" and (ch.Name:sub(1, #SCREEN_PREFIX) == SCREEN_PREFIX or ch.Name:sub(1, 12) == "HttpModifier") then
                     ch:Destroy()
                 end
             end
         end)
     end
 
+    pcall(function()
+        if STATE_STORE and rawget(STATE_STORE, STATE_KEY) == State then rawset(STATE_STORE, STATE_KEY, nil) end
+    end)
     for _, tbl in ipairs({ GENV, ENV, _G }) do
         if type(tbl) == "table" then
             pcall(function()
                 if rawget(tbl, STATE_KEY) == State then rawset(tbl, STATE_KEY, nil) end
+            end)
+            pcall(function()
+                if rawget(tbl, "__HttpModifierState") == State then rawset(tbl, "__HttpModifierState", nil) end
             end)
             pcall(function()
                 local hm = rawget(tbl, "HttpModifier")
@@ -3500,8 +3539,10 @@ local function is_ours(obj)
     local guard = 0
     while cur and cur ~= HUI and cur ~= CoreGui and guard < 40 do
         guard = guard + 1
+        local okA, owned = pcall(function() return cur:GetAttribute("UiPanelOwn") end)
+        if okA and owned == true then return true end
         local nm = cur.Name
-        if type(nm) == "string" and nm:sub(1, 12) == "HttpModifier" then return true end
+        if type(nm) == "string" and (nm:sub(1, #SCREEN_PREFIX) == SCREEN_PREFIX or nm:sub(1, 12) == "HttpModifier") then return true end
         cur = cur.Parent
     end
     return false
@@ -3896,21 +3937,10 @@ Bot.start_watch = function()
     end)
 end
 
--- Prepended to the target source: runs inside the target chunk's own
--- environment and asks the bridge to hook that env (request/game/HttpService).
-local BRIDGE_PRELUDE = table.concat({
-    "do",
-    "local ok,b=pcall(function() local g=getgenv and getgenv() or nil; return (g and g.__HttpModifierBridge) or (_G and _G.__HttpModifierBridge) end)",
-    "if ok and type(b)=='function' then",
-    "local e; pcall(function() e=getfenv(1) end)",
-    "if type(e)~='table' then pcall(function() e=getfenv() end) end",
-    "if type(e)~='table' then e=_G end",
-    "pcall(b,e)",
-    "end",
-    "end",
-    "",
-}, "\n")
-
+-- Load & Watch: the target source is compiled EXACTLY as fetched — no prelude,
+-- no custom chunk name — so integrity checks / line numbers / source hashes
+-- behave the same as a direct executor loadstring(game:HttpGet(...))().
+-- The loader's own environment is hooked afterwards through getfenv(loader).
 Bot.load_and_watch = function()
     local box = State.ui.loadBox
     local text = (box and box.Text) or ""
@@ -3937,7 +3967,7 @@ Bot.load_and_watch = function()
         end
         log("Source length: " .. tostring(#src), "info")
         pcall(function() UI.set_task("COMPILING TARGET  ·  " .. tostring(#src) .. " chars", 0.58, THEME.accent2) end)
-        local loader, cerr = loadstring(BRIDGE_PRELUDE .. src, "@http_modifier_target")
+        local loader, cerr = loadstring(src)
         if type(loader) ~= "function" then
             log("Compile error: " .. shorten(tostring(cerr), 160), "err")
             pcall(function() UI.set_task("COMPILE FAILED", 1, THEME.errText) end)
@@ -3945,6 +3975,17 @@ Bot.load_and_watch = function()
             pcall(function() open_error_popup("Target Compile Error", tostring(cerr), tostring(cerr)) end)
             return
         end
+        -- install env hooks on the compiled chunk without touching its source
+        pcall(function()
+            local env = nil
+            local okg, e = pcall(getfenv, loader)
+            if okg and type(e) == "table" then env = e end
+            if type(env) ~= "table" and debug and debug.getfenv then
+                local okd, e2 = pcall(debug.getfenv, loader)
+                if okd and type(e2) == "table" then env = e2 end
+            end
+            if type(env) == "table" then pcall(install_in_env, env) end
+        end)
         State.loadedOnce = true
         log("Executing target script ...", "load")
         pcall(function() UI.set_task("RUNNING TARGET  ·  hooks live", 0.84, THEME.accent) end)
@@ -4427,13 +4468,6 @@ else
     log("Hook mode: direct field hooks", "ok")
 end
 
--- expose the env bridge for the Load & Watch prelude
-for _, tbl in ipairs({ GENV, ENV, _G }) do
-    if type(tbl) == "table" then
-        pcall(rawset, tbl, "__HttpModifierBridge", install_in_env)
-    end
-end
-
 UI.update_counts()
 
 State.teardown = function()
@@ -4455,5 +4489,8 @@ pcall(function()
     State.inputConns[#State.inputConns + 1] = conn
 end)
 
--- expose the engine for other scripts / debugging
-pcall(function() GENV.HttpModifier = { State = State, RuleEngine = RuleEngine, UI = UI, Bot = Bot } end)
+-- internal engine reference (kept on State, not exported into getgenv)
+State.engine = { State = State, RuleEngine = RuleEngine, UI = UI, Bot = Bot }
+pcall(function()
+    if STATE_STORE then STATE_STORE[STATE_KEY] = State end
+end)
