@@ -1,0 +1,1004 @@
+--[==[
+    Piano Autoplay for "Piano Keyboard v1.1" (NickPatella)
+    -----------------------------------------------------
+    - Luna UI with three song tabs: Interstellar / Classics / TikTok
+    - 59 songs, parsed from compact token streams
+    - Plays through the game's own LocalScript (PlayNoteClient), so
+      key highlights, piano samples and server relay all behave like
+      real key presses
+    - Built-in rate limiter keeps every rolling 1.05s window at 38
+      notes or fewer (the game closes the piano at 48 notes/second)
+    - Controls: pause/resume (RightShift), next song (RightControl),
+      tempo, transpose, auto-play next, loop, and Unload Menu
+]==]
+
+local Players = game:GetService("Players")
+local lp = Players.LocalPlayer
+local genv = getgenv()
+
+-- Tear down a previous copy first (re-execute / live-reload safe)
+if genv.__piano_autoplay and type(genv.__piano_autoplay.stop) == "function" then
+    pcall(genv.__piano_autoplay.stop)
+end
+if genv.__piano_autoplay == nil then
+    local hui = gethui and gethui()
+    if hui then
+        for _, child in ipairs(hui:GetChildren()) do
+            if child.Name == "Luna UI" then
+                pcall(function() child:Destroy() end)
+            end
+        end
+    end
+end
+genv.__piano_autoplay = nil
+
+local LUNA_URL = "https://raw.githubusercontent.com/Nebula-Softworks/Luna-Interface-Suite/master/source.lua"
+
+-- Same key layout the game itself uses in LetterToNote (index = note 1..61)
+local KEY_STR = "1!2@34$5%6^78*9(0qQwWeErtTyYuiIoOpPasSdDfgGhHjJklLzZxcCvVbBnm"
+local KEY_NOTE = {}
+for i = 1, #KEY_STR do
+    KEY_NOTE[string.sub(KEY_STR, i, i)] = i
+end
+
+-- ============================================================
+-- Song catalog
+-- ============================================================
+local SONGS = {
+	{
+		id = "cornfield",
+		cat = "Interstellar",
+		name = "Cornfield Chase",
+		by = "Hans Zimmer · Interstellar",
+		step = 0.16,
+		tokens = [==[u u u u u u u u u u u [eup] u u [rua] u u u u u [eup] [rua] [tus] [rua] [eup] [rua] [tus] u u [rua] u u u u u [eup] u [uf] [tus] u u [rua] u u u u u [eup] [uf] [tus] [rua] [eup] [rua] [tus] u u [rua] u u u u u [eup] [uf] [tus] [rua] [eup] [rua] [tus] u u [yud] u u [uf] u u [eup] a [us] a [up] s [rua] p [uo] p [ua] o [ua] p [uo] p [ua] o [eup] s [rua] d [tus] p [rua] o [eup] s [rua] d [tus] d [us] a [up] s [rua] p [uo] p [ua] o [ua] p [uo] f [ua] o [ep] u a u s u a u p u s u [ra] u p u o u p u a u o u a u p u o u f u a u o u [ep] u s u [ra] u d u [ts] u p u [ra] u o u [ep] u s u [ra] u d u [ts] u d u s u a u p u s u [ra] u p u o u p u a u o u a u p u o u f u a u o u [ep] u a u s u a u f u a u [ts] u d u s u a u p u s u [ra] u p u o u p u a u o u a u p u o u f u a u o u [ep] u s u f u a u [ts] u p u [ra] u o u [ep] u s u [ra] u d u [ts] u a u p u a u s u p u [yd] u s u a u s u d u a u [uf] u f u f u f u f u f u [uf] [uf] [uf] [uf] [uf] [uf] [qup] [uf] u [up] [uf] u [wua] [uf] u [ua] [uf] u [eus] [uf] u [us] [uf] u [wud] [uf] u [ud] [uf] [ua] [4qup] f [uf] f u f [up] f [uf] f u f [5wua] f [uf] f u f [ua] f [uf] f u f [6eus] f [uf] f u f [us] f [uf] f u f [5wud] f [uf] f u f [ud] f [uf] f u f [pk] [sl] [fk] l [pk] [sl] [fk] l [pk] [sl] [fk] l [ak] [dl] [fk] l [ak] [dl] [fk] l [ak] [dl] [fk] l [ak] [dl] [fk] l [ak] [dl] [fk] l [ak] [dl] [fk] l [pk] [sl] [fk] l [ok] [al] [fk] l [pk] [sl] [fk] l [ak] [dl] [fk] l [pk] [sl] [fk] l [ok] [al] [fk] l [qpj] t u p [ufx] t q t u p u t [qpj] t u p [ufx] t q t u p u t [wak] y u a [ufx] y w y u a u y [wak] y u a [ufx] y w y u a u y [esl] t u s [ufx] t e t u s u t [esl] t u s [ufx] t e t u s u t [wdz] y u a [ufx] y w y u a u y [wdz] y u a [ufx] y w y [uak] a u y [4pj] 8 0 e [0fx] 8 4 8 0 e 0 8 [4pj] 8 0 e [0fx] 8 4 8 0 e 0 8 [5ak] 9 0 r [0fx] 9 5 9 0 r 0 9 [5ak] 9 0 r [0fx] 9 5 9 0 r 0 9 [6sl] 8 0 t [0fx] 8 6 8 0 t 0 8 [6sl] 8 0 t [0fx] 8 6 8 0 t 0 8 [5dz] 9 0 r [0fx] 9 5 9 0 r 0 9 [5dz] 9 0 r [0fx] 9 5 9 [0ak] r 0 9 [4e] q 0 8 u 8 0 q e q 0 8 [4e] q 0 8 u 8 0 q e q 0 8 [5r] 0 9 7 u 7 9 0 r 0 9 7 [5r] 0 9 7 u 7 9 0 r 0 9 7 [6t] e 0 8 u 8 0 e t e 0 8 [6t] e 0 8 u 8 0 e t e 0 8 [4p] i u t f t u i p i u t [4p] i u t f t u i p i u t [5a] u y r f r y u a u y r [5a] u y r f r y u a u y r [6s] p u t f t u p s p u t [6s] p u t f t u p s p u t [5d] o u y f y u o d o u y [5d] o u y f y u o a o u y [qes] d f g [uf] d f s d f g h [ed] f g h [uj] h g f g h j k [wrl] k j k [uh] j k f k h j h [rj] k z f [uh] j k h j k z f [etl] k l j [uk] l z j l k l j [tk] l z j [ul] k l j f l k l [wyj] k l z [ul] k l z x k l z [yx] k l z [ux] k l z x z l k [ipl] z x c [fx] z x l [pz] x c v [pz] x c v [fb] v c x [pc] v b n [oam] n b n [fv] b n x [an] v b v [ab] n x [fv] b n v [ab] n x [psm] n m b [fn] m b [sm] n m b [sn] m b [fm] n m b [sx] m n m [odb] n m [fm] n m d n m d n m f n m a n m [ufx] f f f f f [4p] [8i] [0u] [et] [0f] [8t] [4u] [8i] [0p] [ei] [0u] [8t] [4p] [8i] [0u] [et] [0f] [8t] [4u] [8i] [0p] [ei] [0u] [8t] [5a] [9u] [0y] r [0f] [9r] [5y] [9u] [0a] [ru] [0y] [9r] [5a] [9u] [0y] r [0f] [9r] [5y] [9u] [0a] [ru] [0y] [9r] [6s] [8p] [0u] t [0f] [8t] [6u] [8p] [0s] [tp] [0u] [8t] [6s] [8p] [0u] t [0f] [8t] [6u] [8p] [0s] [tp] [0u] [8t] [5d] [9o] [0u] [ry] [0f] [9y] [5u] [9o] [0d] [ro] [0u] [9y] [5d] [9o] [0u] [ry] [0f] [9y] [5u] [9o] [0a] [ro] [0u] [9y] [qj] [tg] [uf] [ps] [ux] [ts] [qf] [tg] [uj] [pg] [uf] [ts] [qj] [tg] [uf] [ps] [ux] [ts] [qf] [tg] [uj] [pg] [uf] [ts] [wk] [yf] [ud] a [ux] [ya] [wd] [yf] [uk] [af] [ud] [ya] [wk] [yf] [ud] a [ux] [ya] [wd] [yf] [uk] [af] [ud] [ya] [el] [tj] [uf] s [ux] [ts] [ef] [tj] [ul] [sj] [uf] [ts] [el] [tj] [uf] s [ux] [ts] [ef] [tj] [ul] [sj] [uf] [ts] [wz] [yh] [uf] [ad] [ux] [yd] [wf] [yh] [uz] [ah] [uf] [yd] [wz] [yh] [uf] [ad] [ux] [yd] [wf] [yh] [uk] [ah] [uf] [yd] [ib] [sc] [fx] [jl] f [sl] [ix] [sc] [fb] [jc] [fx] [sl] [ib] [sc] [fx] [jl] f [sl] [ix] [sc] [fb] [jc] [fx] [sl] [on] [dx] [fz] k f [dk] [oz] [dx] [fn] [kx] [fz] [dk] [on] [dx] [fz] k f [dk] [oz] [dx] [fn] [kx] [fz] [dk] [pm] [sb] [fx] l f [sl] [px] [sb] [fm] [lb] [fx] [sl] [pm] [sb] [fx] l f [sl] [px] [sb] [fm] [lb] [fx] [sl] o [dv] [fx] [kz] f [dz] [ox] [dv] f [kv] [fx] [dz] o [db] [fn] [km] f [db] [on] [dm] f [kn] [fm] d [ufx] f f f f f f f f f f f]==],
+	},
+	{
+		id = "day-one",
+		cat = "Interstellar",
+		name = "Day One",
+		by = "Hans Zimmer · Interstellar",
+		step = 0.3,
+		tokens = [==[u - u - u - u - u - u - u - u - u - u - u - [6p] - u - u - [7a] - u - u - u - u - u - [6p] - [7a] - [8s] - [7a] - [6p] - [7a] - [8s] - u - u - [7a] - u - u - u - u - [6p] - u - [0f] - [8s] - u - u - [7a] - u - u - u - u - [6p] - [0f] - [8s] - [7a] - [6p] - [7a] - [8s] - u - u - [7a] - u - u - u - u - u - [6p] - [0f] - [8s] - [7a] - [6p] - [7a] - [8s] - u - u - [9d] - u - u - [0f] - u - u - [6p] u a u s u a u p u s u [7a] u p u o u p u a u o u a u p u o u p u a u o u [6p] u s u [7a] u d u [8s] u p u [7a] u o u [6p] u s u [7a] u d u [8s] u d u s u a u p u s u [7a] u p u o u p u a u o u a u p u o u f u a u o u [6p] u a u s u a u p u s u [7a] u p u o u p u a u o u a u p u o u f u a u o u [6p] u s u [7a] u d u [8s] u p u [7a] u o u [6p] u s u [7a] u d u [8s] u d u s u a u p u s u [7a] u p u o u p u a u o u a u p u o u f u a u o u [6p] u a u s u a u [0f] u a u [8s] u d u s u a u p u s u [7a] u p u o u p u a u o u a u p u o u f u a u o u [6p] u s u [0f] u a u [8s] u p u [7a] u o u [6p] u s u [7a] u d u [8s] u d u s u a u p u s u [7a] u p u o u p u a u o u a u p u o u f u a u o u [6p] u s u [0f] u a u [8s] u p u [7a] u o u [6p] u s u [7a] u d u [8s] u a u p u a u s u p u [9d] u s u a u s u d u a u [0f] u f u f u f u f u f u f - f - f - f - f - f - [4p] - f - - p - f - [qp] - [5a] - f - - a w f w a w [6s] e f e - e s e f e s e [5d] w f w - w d w f w a w [4p] [qt] f [qt] p [qt] p [qt] f [qt] p [qt] [5a] [wr] f [wr] a [wr] a [wr] f [wr] a [wr] [6s] [et] f [et] s [et] s [et] f [et] s [et] [5d] [wy] f [wy] d [wy] d [wy] f [wy] a [wy] [4j] g [if] s x s [if] g j g [if] s j g [if] s x s [if] g j g [if] s [5k] f [od] a x a [od] f k f [od] a k f [od] a x a [od] f k f [od] a [6l] j [pf] s x s [pf] j l j [pf] s l j [pf] s x s [pf] j l j [pf] s [5z] h [of] d x d [of] h z h [of] d z j [ok] l z j [ok] l z k [ol] z [0x] - u - u - u - u - u - [0s] u [0s] u [0s] u [0s] u [0s] u [0s] u [0s] u [0s] u [0s] u [0s] u [0s] u [0s] u [0d] u [0d] u [0d] u [0d] u [0d] u [0d] u [0d] u [0d] u [0d] u [0d] u [0d] u [0d] u [0s] d [0f] g [0f] d [0f] s [0d] f [0g] h [0d] f [0g] h [0j] h [0g] f [0g] h [0j] k [wl] k [wj] k [wh] j [wk] f [wk] h [wj] h [wj] k [wz] f [wh] j [wk] h [wj] k [wz] f [el] k [el] j [ek] l [ez] j [el] k [el] j [ek] l [ez] j [el] k [el] j [ef] l [ek] l [rj] k [rl] z [rl] k [rl] z [rx] k [rl] z [rx] k [rl] z [rx] k [rl] z [rx] k [rl] z [0x]]==],
+	},
+	{
+		id = "first-step",
+		cat = "Interstellar",
+		name = "First Step",
+		by = "Hans Zimmer · Interstellar",
+		step = 0.3,
+		tokens = [==[u - u - u - u - u - u - u - u - u - p - u - u - a - u - u - u - u - u - p - a - s - a - p - a - s - u - u - a - u - u - u - u - u - p - u - f - a - u - u - p - u - u - u - u - u - p - u - f - s - a - p - a - s - u - a - u - u - u - u - u - p - u - f - s - a - p - a - s - u - d - u - u - u - u - u - f - u - u - p a s a p s a p o p a p a p o p a p p s a d s p a o p s a d s d s a p s a p o p a o a p o f a o f u f u f - f - f - f - f - f - f - p - f - u - p - f - u - a - f - u - a - f - u - s - f - u - s - f - u - d - f - u - d - f - u - p - f - u - p - f - u - a - f - u - a - f - u - s - f - u - s - f - u - d - f - u - d - f - a - p 8 0 e f 8 4 8 0 e 0 8 p 8 0 e f 8 4 8 0 e 0 8 a 9 0 r f 9 5 9 0 r 0 9 a 9 0 r f 9 5 9 0 r 0 9 s 8 0 t f 8 6 8 0 t 0 8 s 8 0 t f 8 6 8 0 t 0 8 d 8 0 r f 8 5 8 0 r 0 8 d 8 0 r f 8 5 8 0 r 0 8 q - u - - e - u - - w - u - - r - u - - e - u - - t - u - - w - u - - y - u - r - p i u t f t u i p i u t p i u t f t u i p i u t a o u y f y u o a o u y a o u y f y u o a o u y s p i t f t i p s p i t s p i t f t i p s p i t d o u y f y u o d o u y d o u y f y u o d o u y t - - - u - u - u - u - u - u - u - u - u - p - f - u - p - f - u - a - f - u - a - f - u - s - f - u - s - f - u - d - f - u - d - f - a - f]==],
+	},
+	{
+		id = "interstellar-soft",
+		cat = "Interstellar",
+		name = "Interstellar (Main Theme)",
+		by = "Hans Zimmer · soft arrangement",
+		step = 0.32,
+		tokens = [==[u - u - u - u - u - u - u - u - u - u - u - u - u - u - u - u - u - u - u - u - u - u - u - u - u - u - u - u - u - u - p - u - f - s - u - u - a - u - u - u - u - u - p - f - s - a - p - a - s - u - u - a - u - u - u - u - u - p - f - s - a - p - a - s - u - u - d - u - u - u - u - u - p a s a p s a p o p a o a p o p a o p s a d s p a o p s a d s d s a p s a p o p a o a p o f a o p a s a f a s d s a p s a p o p a o a p o f a o p s f a s p a o p s a d s a p a s p a p o p a o a p o f a o p s f a s p a o p s a d s a p a s p d s a s d a f u f u f u f u f u f u f - f - f - f - f - f - p - f - - p - f - - a - f - - a - f - - s - f - - s - f - - d - f - - d - f - a - p - f - u - p - f - u - a - f - u - a - f - u - s - f - u - s - f - u - d - f - u - d - f - a - p - f - u - p - f - u - a - f - u - a - f - u - s - f - u - s - f - u - d - f - u - d - f - a - p p f u p p p p f u p p a a f u a a a a f u a a s s f f s s s s f f s s d d f f d d d d f f a a p p f u p p p p f u p p a a f u a a a a f u a a s s f f s s s s f f s s d d f f d d d d f f a a p - f - - j - x - - a - f - - k - x - r - s - f - - l - x - - d - f - - z - x - - j - x - - j - x - - k - x - - k - x - - l - x - - l - x - - k - x - - x - k - l - x - u - u - u - u - u - x]==],
+	},
+	{
+		id = "mountains",
+		cat = "Interstellar",
+		name = "Mountains",
+		by = "Interstellar Suite (hand arrangement)",
+		step = 0.185,
+		tokens = [==[[yb] - i - p - i - [yv] - i - [pc] - i - [Ex] - y - i - y - [Ez] - y - i - y - [qc] - e - t - e - [qx] - e - [tz] - e - [tl] - u - o - u - [tz] - u - o - u - [yc] - i - p - i - [yb] - i - p - i - [Ev] - y - i - y - [Ec] - y - i - y - [qx] - e - t - e - [qc] - e - [tx] - e - [tz] - u - o - u - [tx] - u - o - u - [yipb] - - - [yipm] - - - [yipn] - - - [yipb] - - - [Eyib] - - - [Eyiv] - - - [Eyic] - - - [Eyiv] - - - [Ewyb] - - - [Ewyn] - - - [Ewym] - - - [Ewyn] - - - [eTun] - - - [eTub] - - - [eTun] - - - [eTub] - - - [ybip] - - - [iyp] - - - [pvyi] - - - [icyp] - - - [Exyi] - - - [yEi] - - - [izEy] - - - [yEi] - - - [qcet] - - - [eqt] - - - [txqe] - - - [ezqt] - - - [tluo] - - - [uto] - - - [oztu] - - - [uto] - - - [yb] - i - [pmyi] - i - y - i - [pn] - [ib] - [qmyip] - e - t - e - q - e - t - e - [Ebnwy] - y - E - y - E - y - E - y - [ebnmTu] - T - u - e - e - T - u - e - [ybmip] - - - i - - - p - - - i - - -]==],
+	},
+	{
+		id = "where-going",
+		cat = "Interstellar",
+		name = "Where We're Going",
+		by = "Interstellar Suite (hand arrangement)",
+		step = 0.215,
+		tokens = [==[[ex] - p - s - f - [sb] - p - s - f - [qb] - i - p - s - [pv] - i - p - s - [tv] - u - o - l - [ox] - u - o - l - [wz] - r - y - h - y - r - y - h - [ex] - p - s - f - [sb] - p - s - f - [qm] - i - p - s - [pn] - i - p - s - [yb] - i - p - z - [pv] - i - p - z - [un] - o - a - x - [ax] - o - a - x - [ex] - p - s - f - [sb] - p - s - f - [qb] - i - p - s - [pv] - i - p - s - [tv] - u - o - l - [ox] - u - o - l - [wz] - r - y - h - y - r - y - h - [ex] - p - s - f - [sb] - p - s - f - [qb] - i - p - s - [pv] - i - p - s - [wz] - r - y - h - y - r - y - h - [eb] - p - s - f - [sxm] - p - s - f -]==],
+	},
+	{
+		id = "stay-hand",
+		cat = "Interstellar",
+		name = "Stay",
+		by = "Interstellar Suite (hand arrangement)",
+		step = 0.3,
+		tokens = [==[[ex] p s [fb] s p [qb] i p [sv] p i [tv] u o [lx] o u [wz] r y [hx] y r [ex] p s [fc] s p [qc] i p [sb] p i [yb] i p [zv] p i [ux] o a [xn] a o [ex] p s [fb] s p [qm] i p [sn] p i [yb] i p [zv] p i [wv] r y [hx] y r [ex] p s [fb] s p [qb] i p [sv] p i [wz] r y [hx] y r [ex] p s f s p]==],
+	},
+	{
+		id = "stay",
+		cat = "Interstellar",
+		name = "S.T.A.Y.",
+		by = "Hans Zimmer · Interstellar",
+		step = 0.26,
+		tokens = [==[[4p] - f - - p - f - - [5a] - f - - a - f - - [6s] - f - - s - f - - [5d] - f - - d - f - - [4p] - f - - p - f - - [5a] - f - - a - f - - [6s] - f - - s - f - - [5d] - f - - d - f - - [4p] - f - - p - f - - [5a] - f - - a - f - - [6s] - f - - s - f - - [5d] - f - - d - f - - [4p] - f - - p - f - - [5a] - f - - a - f - - [6s] - f - - s - f - - [5d] - f - - d - f - - [4p] 8 [qf] 8 4 8 [4p] 8 [qf] 8 4 8 [5a] 9 [wf] 9 5 9 [5a] 9 [wf] 9 5 9 [6s] 0 [ef] 0 6 0 [6s] 0 [ef] 0 6 0 [5d] 9 [wf] 9 5 9 [5d] 9 [wf] 9 [5a] 9 [4p] 8 [qf] 8 4 8 [4p] 8 [qf] 8 4 8 [5a] 9 [wf] 9 5 9 [5a] 9 [wf] 9 5 9 [6s] 0 [ef] 0 6 0 [6s] 0 [ef] 0 6 0 [5d] 9 [wf] 9 5 9 [5d] 9 [wf] 9 5 9 [4p] 8 [qx] 8 4 8 [4p] 8 [qx] 8 4 8 [5a] 9 [wx] 9 5 9 [5a] 9 [wx] 9 5 9 [6s] 0 [ex] 0 6 0 [6s] 0 [ex] 0 6 0 [5d] 9 [wx] 9 5 9 [5d] 9 [wx] 9 5 9 [4p] 8 [qx] 8 4 8 [4p] 8 [qx] 8 4 8 [5a] 9 [wx] 9 5 9 [5a] 9 [wx] 9 5 9 [6s] 0 [ex] 0 6 0 [6s] 0 [ex] 0 6 0 [5d] 9 [wx] 9 5 9 [5d] 9 [wx] 9 5 9 [4p] 8 [qf] 8 [4p] 8 [4p] 8 [qf] 8 [4p] 8 [5a] 9 [wf] 9 [5a] 9 [5a] 9 [wf] 9 [5a] 9 [6s] 0 [ef] 0 [6s] 0 [6s] 0 [ef] 0 [6s] 0 [5d] 9 [wf] 9 [5d] 9 [5d] 9 [wf] 9 [5a] 9 [4p] 8 [qf] 8 [4p] 8 [4p] 8 [qf] 8 [4p] 8 [5a] 9 [wf] 9 [5a] 9 [5a] 9 [wf] 9 [5a] 9 [6s] 0 [ef] 0 [6s] 0 [6s] 0 [ef] 0 [6s] 0 [5d] 9 [wf] 9 [5d] 9 [5d] 9 [wf] 9 [5a] 9 [4p] 8 [qx] 8 [4p] 8 [4p] 8 [qx] 8 [4p] 8 [5a] 9 [wx] 9 [5a] 9 [5a] 9 [wx] 9 [5a] 9 [6s] 0 [ex] 0 [6s] 0 [6s] 0 [ex] 0 [6s] 0 [5d] 9 [wx] 9 [5d] 9 [5d] 9 [wx] 9 [5a] 9 [4p] 8 [qx] 8 [4p] 8 [4p] 8 [qx] 8 [4p] 8 [5a] 9 [wx] 9 [5a] 9 [5a] 9 [wx] 9 [5a] 9 [6s] 0 [ex] 0 [6s] 0 [6s] 0 [ex] 0 [6s] 0 [5d] 9 [wx] 9 [5d] 9 [5d] 9 [wx] 9 5 9 [4p] [8i] [qp] [8i] [4p] [8i] [4p] [8i] [qp] [8i] [4p] [8i] [5a] [9o] [wa] [9o] [5a] [9o] [5a] [9o] [wa] [9o] [5p] [9a] [6s] [0p] [es] [0p] [6s] [0p] [6s] [0p] [es] [0p] [6s] [0p] [5d] [9a] [wd] [9a] [5d] [9a] [5d] [9a] [wd] [9a] [5d] [9a] [4j] [8g] [qj] [8g] [4j] [8g] [4j] [8g] [qj] [8g] [4j] [8g] [5k] [9h] [wk] [9h] [5k] [9h] [5k] [9h] [wk] [9h] [5j] [9k] [6l] [0j] [el] [0j] [6l] [0j] [6l] [0j] [el] [0j] [6l] [0j] [5z] [9k] [wz] [9k] [5z] [9k] [5x] [9l] [wx] [9l] [5x] [9l] [4j] 8 [qx] 8 [4l] 8 [4j] 8 [qx] 8 [4l] 8 [5k] 9 [wx] 9 [5l] 9 [5k] 9 [wx] 9 [5l] 9 [6l] 0 [ex] 0 [6l] 0 [6l] 0 [ex] 0 [6l] 0 [5z] 9 [wx] 9 [5k] 9 [5z] 9 [wx] 9 [5k] 9 [4j] 8 [qx] 8 [4l] 8 [4j] 8 [qx] 8 [4l] 8 [5k] 9 [wx] 9 [5l] 9 [5k] 9 [wx] 9 [5l] 9 [6l] 0 [ex] 0 [6l] 0 [6l] 0 [ex] 0 [6l] 0 [5z] 9 [wx] 9 [5k] 9 [5z] 9 [wx] 9 [5k] 9 [4p] 8 [qx] 8 4 8 [4p] 8 [qx] 8 4 8 [5a] 9 [wx] 9 5 9 [5a] 9 [wx] 9 5 9 [6s] 0 [ex] 0 6 0 [6s] 0 [ex] 0 6 0 [5d] 9 [wx] 9 5 9 [5d] 9 [wx] 9 5 9 [4p] 8 [qx] 8 4 8 [4p] 8 [qx] 8 4 8 [5a] 9 [wx] 9 5 9 [5a] 9 [wx] 9 5 9 [6s] 0 [ex] 0 6 0 [6s] 0 [ex] 0 6 0 [5d] 9 [wx] 9 5 9 [5d] 9 [wx] 9 5 9 [4p] 8 [qf] 8 4 8 [4p] 8 [qf] 8 4 8 [5a] 9 [wf] 9 5 9 [5a] 9 [wf] 9 5 9 [6s] 0 [ef] 0 6 0 [6s] 0 [ef] 0 6 0 [5d] 9 [wf] 9 5 9 [5d] 9 [wf] 9 [5a] 9 [4p] 8 [qf] - - p - f - - [5a] 9 [wf] - - a - f - - [6s] 0 [ef] - - s - f - - [5d] 9 [wf] - - d - f - - [5d] 9 [wf] - - [3a]]==],
+	},
+	{
+		id = "no-time",
+		cat = "Interstellar",
+		name = "No Time for Caution",
+		by = "Hans Zimmer · Interstellar",
+		step = 0.115,
+		tokens = [==[[0etp] 6 [3rt] 6 [0tp] 6 [3r] 6 [0ep] 6 [3t] 6 [0ra] 7 [3e] 7 [0wa] 7 [3e] 7 [0ra] 7 [3w] 7 [0ra] 7 [3ew] 7 [0wa] 7 [3e] 7 [0ra] 7 [3w] 7 [0ep] 6 3 6 [0ra] 6 3 6 [0ts] 6 3 6 [0ra] 6 3 6 [0ep] 6 3 6 [0ra] 6 3 6 [0ts] 6 [3t] 6 [0ws] 6 [3t] 6 [0rs] 6 [3e] 6 [0ra] 7 [3e] 7 [0wa] 7 [3e] 7 [0ra] 7 [3w] 7 [0ra] 7 [3e] 7 [0wa] 7 [3e] 7 [0ra] 7 [3w] 7 [0ep] 6 [3r] 6 [0tp] 6 [3r] 6 [0uf] 6 [3t] 6 [0es] 6 [3r] 6 [0ts] 6 [3r] 6 [0es] 6 [3t] 6 [0ra] 7 [3e] 7 [0wa] 7 [3e] 7 [0ra] 7 [3w] 7 [0ra] 7 [3e] 7 [0wa] 7 [3e] 7 [0ra] 7 [3w] 7 [0ep] 6 3 6 [0uf] 6 3 6 [0ts] 6 3 6 [0ra] 6 3 6 [0ep] 6 3 6 [0ra] 6 3 6 [0ts] 6 3 6 [0ts] 6 3 6 [0ts] 6 3 6 [0ra] 7 [3e] 7 [0wa] 7 [3e] 7 [0ra] 7 [3w] 7 [0ra] 7 [3e] 7 [0wa] 7 [3e] 7 [0ra] 7 [3w] 7 [0ep] 6 [3r] 6 [0tp] 6 [3r] 6 [0uf] 6 [3t] 6 [0es] 6 [3r] 6 [0ts] 6 [3r] 6 [0es] 6 [3t] 6 [0ra] 7 [3e] 7 [0wa] 7 [3e] 7 [0ra] 7 [3w] 7 [0ra] 7 [3e] 7 [0wa] 7 [3e] 7 [0ra] 7 [3w] 7 [0ep] 6 3 6 [0uf] 6 3 6 [0ts] 6 3 6 [0ra] 6 3 6 [0ep] 6 3 6 [0ra] 6 3 6 [0ts] 6 3 6 [0ts] 6 3 6 [0ts] 6 3 6 [0yd] 7 3 7 [0yd] 7 3 7 [0yd] 7 3 7 [30uf] [7a] [30IG] [7a] [30oh] [7a] [30IG] [7a] [30uf] [7a] [I30h] [7a] [30IG] [7a] [30uf] [7a] [30yd] [7a] [30uf] [7a] [30IG] [7a] [30yd] [7a] [10uf] [5a] [10IG] [5a] [10oh] [5a] [10IG] [5a] [10uf] [5a] [I10h] [5a] [20IG] [6a] [20ra] [6I] [20IG] [6a] [20oh] [6a] [20IG] [6a] [20ak] [6G] [10uf] [5a] [10IG] [5a] [10oh] [5a] [10IG] [5a] [10uf] [5a] [I10h] [5a] [20IG] [6a] [20ra] [6I] [20IG] [6a] [20oh] [6a] [20IG] [6a] [20ak] [6G] [30uf] [7a] [30IG] [7a] [30oh] [7a] [30IG] [7a] [30uf] [7a] [I30h] [7a] [30IG] [7a] [30uf] [7a] [30yd] [7a] [30uf] [7a] [30IG] [7a] [30yd] [7a] [10uf] [5a] [10IG] [5a] [10oh] [5a] [10IG] [5a] [10uf] [5a] [10oh] [5a] [20IG] [6a] [20ra] [6I] [20IG] [6a] [20oh] [6a] [20IG] [6a] [20ak] [6G] [20uf] [6a] [20IG] [6a] [20oh] [6a] [20IG] [6a] [20uf] [6a] [I20h] [6a] [30uf] [7a] [30IG] [7a] [30oh] [7a] [30IG] [7a] [30uf] [7a] [30oh] [7a] [qetupx] j f j x j f j j f j x j f j j f j x j f j [qetupx] j f j x j f j [wryuax] j f j x j f j j f j x j f j j f j x j f j [wryuax] j f j x j f j [etusx] j f j x j f j j f j x j f j j f j x j f j [etusx] j f j x j f j [ruodx] j f j x j f j j f j x j f j j f j x j f j [ruodx] j f j x j f j [48ex] j f j x j f j j f j x j f j j f j x j f j [48ex] j f j x j f j [50rx] j f j x j f j j f j x j f j j f j x j f j [50rx] j f j x j f j [60tx] j f j x j f j j f j x j f j j f j x j f j [60tx] j f j x j f j [qetyx] j f j x j f j j f j x j f j j f j x j f j [qetupx] j f j x j f j [wryuax] j f j x j f j j f j x j f j j f j x j f j [wryuax] j f j x j f j [etusx] j f j x j f j j f j x j f j j f j x j f j [etusx] j f j x j f j [ruodx] j f j x j f j j f j x j f j j f j x j f j [ruodx] j f j [ruodx] j f j [qetupx] j f j x j j j j j j j f j x j f j [qetupx] j [qetupf] j [qetupx] j [qetupf] j [wryuax] j f j x j j j j j j j f j x j f j [wryuax] j [wryuaf] j [wryuax] j [wryuaf] j [etusx] j f j x j j j j j j j f j x j f j [etusx] j [etusf] j [etusx] j [etusf] j [ruodx] j f j x j j j j j j j f j x j f j [ruodx] j [ruodf] j [ruodx] j [ruodf] j [qetupx] j f j x j j j j j j j f j x j f j [qetupx] j [qetupf] j [qetupx] j [qetupf] j [wryuax] j f j x j j j j j j j f j x j f j [wryuax] j [wryuaf] j [wryuax] j [wryuaf] j [etusx] j f j x j j j j j j j f j x j f j [etusx] j [etusf] j [etusx] j [etusf] j [ruodx] j f j x j j j j j j j f j x j f j [ruodx] j f j [ruodx] j f j]==],
+	},
+	{
+		id = "moonlight",
+		cat = "Classics",
+		name = "Moonlight Sonata (1st Mvt)",
+		by = "Beethoven",
+		step = 0.25,
+		tokens = [==[[!*] * 0 % * 0 % * 0 % * 0 % 7 0 % * 0 % * 0 % * 0 6 * 0 6 * 0 [$6] 9 Q 6 6 6 % 8 Q W * 0 % * ( $ 8 ( 0 % * % * 0 % * 0 0 W % * 0 W W ( Q % ( Q % % % % ( Q W W * 0 % * 0 e 6 * 6 6 * 6 3 [%7] 7 0 % 7 0 7 Q 6 7 6 r 6 7 ( [70] % 7 0 % 7 0 % 7 0 % 7 0 5 7 0 5 7 0 5 7 0 w 7 0 w w 7 6 5 7 q 5 7 q [5w] 7 q w w [58] 0 5 7 5 [5^] * 0 Q * 0 Q $ 7 9 [$Q] 7 9 w 3 7 * 7 3 7 * Q $ 7 9 $ 7 9 Q * ^ * $ ^ * 7 9 Q 7 9 Q 7 ( Q r [7(] Q t 0 w [37] 3 0 w 7 0 w E 7 0 w r 7 ( Q 7 ( Q 7 ( Q r ( $ 7 t 7 0 w 7 0 w 7 0 w [3E] 3 0 w r 7 ( Q 7 ( Q r 7 9 q 7 9 q r * W 7 * W e * Q 6 6 Q [7w] 7 9 5 7 [59] Q $ 6 6 $ 6 ( * $ 6 ! $ 6 % $ % * 4 % $ 6 * 6 * Q * 6 e T Q e T T W r * W r * W r T W r T T Q e * Q e t * Q e T ! Q e [1Y] % Q W ( Q W ( Q W [1(] Q W 0 W T 0 W T Y $ Q e T 0 E t 8 ( W 8 ( e 8 ( Q 8 ( W Q 8 ( H 8 ( 6 6 ( $ 8 ( 3 % W T 0 W u 0 W T 0 W % 3 % * 3 % 0 3 % * 3 % % 6 $ 8 6 6 8 Q ( e [6Q] t 3 * % 0 * W 0 T W W T W * w 0 E w T E u T o u P Q t e Y t I Y p I s p D s I p Y I t Y e t Q e ( Q 8 ( 6 6 $ 6 @ $ ! $ 6 1 % $ % 6 % $ g $ 6 ! $ 6 1 % $ % 6 % $ 2 $ 6 ! $ 6 1 % $ % 6 % $ ! 6 3 * ! 3 * @ 6 * @ 6 * @ % 8 @ $ 8 - [!3] % * % * 0 % * 0 W * 0 W W ( Q % ( Q % ^ 6 % ( Q W [!W] W 0 % * 0 e $ * 6 6 * 6 % 7 0 % 7 0 Q [67] 7 ( 7 7 ( 0 7 0 7 0 W 7 0 W [7r] W W r r Q e 7 Q e 7 Q e r Q [6e] r r 0 W 7 0 W t 8 Q W T % 0 W Y ( Q W [%(] Q W 0 ! W T 0 W T y 9 Q e 9 Q e t % Q W 8 Q W T 0 W * 0 W * q W W W W y Q e * Q e * 0 Q e t * Q e T * q W * q W * q W T * q W y * Q e * Q e * 6 Q e [$t] $ Q e T [!W] q W * q W T $ Q e * Q e r Q e 7 Q e 7 Q e r 7 0 [7W] e 6 6 W [@e] ( Q W % % Q W * * 0 Q * ( $ * ( W % * ( e 6 6 6 W % * 0 W [*W] W W $ 8 ( $ 8 ( 0 [%W] * % * 0 % * 0 W * 0 % % % Q % ( Q Q ( Q W ( Q % [!%] 0 * W 0 T W u T O u T W t Y e t Q e ( Q 6 8 % $ % * 0 * W 0 T W u T [%O] u T % t Y e t Q e ( Q 6 8 % $ % * 3 % * 0 * % ! 3 % * % 3 % ! 3 % 3 ! % ! % 3 3 3 - [!3] - - [!*] - - [!*]]==],
+	},
+	{
+		id = "fur-elise",
+		cat = "Classics",
+		name = "Für Elise",
+		by = "Beethoven",
+		step = 0.22,
+		tokens = [==[f D f D f a d s [6p] 0 e t u p [3a] 0 W u O a [6s] 0 e u f D f D f a d s [6p] 0 e t u p [3a] 0 W y s a [6p] 0 e f D f D f a d s [6p] 0 e t u p [3a] 0 W u O a [6s] 0 e u f D f D f a d s [6p] 0 e t u p [3a] 0 W y s a [6p] 0 e a s d [8f] w t o g f [5d] w r i f d [6s] 0 e u d s [3a] 0 u u f u f f x D f D f D f D f D f D f a d s [6p] 0 e t u p [3a] 0 W u O a [6s] 0 e u f D f D f a d s [6p] 0 e t u p [3a] 0 W y s a [6p] 0 e a s d [8f] w t o g f [5d] w r i f d [6s] 0 e u d s [3a] 0 u u f u f f x D f D f D f D f D f D f a d s [6p] 0 e t u p [3a] 0 W u O a [6s] 0 e u f D f D f a d s [6p] 0 e t u p [3a] 0 W y s a [6p] 0 e [etus] [etis] [wts] [qs] e t e [tg] e f [qf] E [yd] E [yj] E j [qj] [uh] [eqg] [uf] [eqd] [us] [qp] e [tp] e P [tp] o [ep] P [qs] e t e [td] [ed] [0f] e t [ef] [9yg] [qp] [ws] u w [ud] s a s [wd] i a [tus] h o h p h [ioa] h [uos] h [yiod] h [tuof] h l k [qej] h g f [wrd] h g d [tus] h o h p h [ioa] h [uos] h [yiod] h [tuof] h l k [qej] h g f [wrd] h g d [wrf] g f D f a f D f a f D f a f D f a f D f D f D f D f D f a d s [6p] 0 e t u p [3a] 0 W u O a [6s] 0 e u f D f D f a d s [6p] 0 e t u p [3a] 0 W y s a [6p] 0 e a s d [8f] w t o g f [5d] w r i f d [6s] 0 e u d s [3a] 0 u u f u f f x D f D f D f D f D f D f a d s [6p] 0 e t u p [3a] 0 W u O a [6s] 0 e u f D f D f a d s [6p] 0 e t u p [3a] 0 W y s a [6p] 6 6 6 6 6 [6uos] 6 6 6 6 6 [6ipd] 6 6 6 [s6f] [6dg] [6odg] 6 6 6 [6odg] 6 [6psf] 6 6 6 6 6 [26id] [26] [26] [26] [26us] [26ya] [26tp] [26] [26] [26] [26tp] [26] [36tp] [36] [36us] [36] [53ya] [35] [6tp] 6 6 6 6 6 [6uos] 6 6 6 6 6 [6ipd] 6 6 6 [s6f] [6dg] [6dg] 6 6 6 [6dg] 6 [6dg] ^ ^ ^ ^ ^ [o6d] ^ ^ ^ [6id] [6ys] [yi6p] ^ ^ ^ [6yip] ^ [7yio] 7 7 7 [7yio] 7 [8tup] [0wua] [6e] t u p s f [etud] s a [etup] s f j l x [etuz] l k [etuj] l x b m x [etuz] m n [etuB] b V v C c x Z z L l k J j H h G g s [6p] 0 e t u p [3a] 0 W u O a [6s] 0 e u f D f D f a d s [6p] 0 e t u p [3a] 0 W y s a [6p] 0 e a s d [8f] w t o g f [5d] w r i f d [6s] 0 e u d s [3a] 0 u u f u f f x D f D f D f D f D f D f a d s [6p] 0 e t u p [3a] 0 W u O a [6s] 0 e u f D f D f a d s [6p] 0 e t u p [3a] 0 W u s a [6p] s [6p] 0 e t u p [3a] 0 W u s a [6p]]==],
+	},
+	{
+		id = "canon-in-d",
+		cat = "Classics",
+		name = "Canon in D",
+		by = "Pachelbel",
+		step = 0.25,
+		tokens = [==[9 e y I 6 0 e T 7 Q r y $ * Q e 5 9 w r 2 6 9 Q 5 9 w r 6 0 e T [9G] e y I [6f] 0 e T [7d] Q r y [$S] * Q e [5a] 9 w r [2p] 6 9 Q [5a] 9 w r [6S] 0 e T [9dGp] e y I [6fpS] 0 e T [7adI] Q r y [$IpS] * Q e [5aoy] 9 w r [2Ipy] 6 9 Q [5aoy] 9 w r [6pSu] 0 e T [9d] e [Gy] I [6j] 0 [eh] T [7G] Q [dr] y [$G] * Q [ef] [5d] 9 [aw] r [2d] 6 [9G] Q [5h] 9 [kw] r [6j] 0 e [hT] [9dG] e [Gy] I [6fj] 0 [eh] T [7dG] Q [dr] y [$GS] * Q [ef] [5ad] 9 [aw] r [2dp] 6 [9G] Q [5ah] 9 [kw] r [6jS] 0 e [hT] [9d] [eS] [dy] [Ip] [6p] 0 [eS] T [7d] Q [Gr] y [$j] * Q [ek] [5h] [9G] [fw] [hr] [2G] [6f] [9d] [QS] [5a] [9p] [dw] r [6d] 0 e [ST] [9d] [eS] [dy] [Ip] [6p] 0 [eS] T [7d] Q [Gr] y [$j] * Q [ek] [5h] [9G] [fw] [hr] [2G] [6f] [9d] [QS] [5a] [9p] [dw] r [6d] 0 e [ST] [9d] [eS] [dy] [Ip] [6S] [0p] [ef] [GT] [7d] [dQ] [rS] [ay] [$S] [*G] [jQ] [ek] [5h] [9G] [fw] [hr] [2G] [6f] [9d] [QS] [5a] [9p] [ow] [Ir] [6u] [0o] [eI] [Tu] [9d] [ef] [Gy] [hI] [6j] [0f] [ej] [hT] [7G] [kQ] [jr] [hy] [$j] [*h] [GQ] [ef] [5d] [9a] [aw] [rS] [2d] [6G] f [9d] [GQ] [5h] [9d] S [aw] [rS] [6d] 0 e [ST] [9j] [eG] h [jy] [GI] h [6j] p [0a] S [de] f [GT] h [7G] [dQ] f [Gr] [Iy] o [$p] a [*p] o [pQ] I [eo] p [5o] [9a] p [ow] [Ir] u [2I] u [6y] u [9I] o [pQ] a [5o] [9a] p [aw] [rS] d [6p] a [0S] d [ef] G [hT] j [9j] [eG] h [jy] [GI] h [6j] p [0a] S [de] f [GT] h [7G] [dQ] f [Gr] [Iy] o [$p] a [*p] o [pQ] I [eo] p [5o] [9a] p [ow] [Ir] u [2I] u [6y] u [9I] o [pQ] a [5o] [9a] p [aw] [rS] d [6p] a [0S] d [ef] G [hT] j [9G] [de] f [Gy] [fI] d [6f] S [0d] f [eG] f [dT] S [7d] [aQ] S [dr] [dy] f [$G] h [*G] f [GQ] d [eS] d [5a] [9d] S [aw] [pr] o [2p] o [6I] o [9p] a [QS] d [5a] [9d] S [dw] [rS] a [6S] p [0a] S [de] f [GT] h [9G] [de] f [Gy] [fI] d [6f] S [0d] f [eG] f [dT] S [7d] [aQ] S [dr] [dy] f [$G] h [*G] f [GQ] d [eS] d [5a] [9d] S [aw] [pr] o [2p] o [6I] o [9p] a [QS] d [5a] [9d] S [dw] [rS] a [6S] p [0a] S [de] f [GT] h [9j] [de] [Gy] [Ij] [6j] [0k] [ej] [hT] [7G] Q r [Gy] [$G] [*h] [GQ] [ef] [5d] [9s] [aw] [rs] [2d] 6 [9p] Q p [5d] [9s] [aw] [rs] [6d] 0 [eS] T [9j] e y [Ij] [6j] [0k] [ej] [hT] [7G] Q r [Gy] [$G] [*h] [GQ] [ef] [5d] [9s] [aw] [rs] [2d] 6 [9p] Q p [5d] [9s] [aw] [rs] [6d] 0 e [ST] [9G] [eI] [oy] I [6u] [0f] [eG] [fT] [7d] [IQ] [dr] [ay] [$p] [*p] [oQ] [ep] [5a] [9a] [Sw] [ar] [2p] [6p] [9o] [pQ] [5a] [9a] [pw] [ar] [6S] [0S] [ae] [ST] [9d] [de] [fy] [dI] [6S] [0S] [de] [ST] [7a] [aQ] [pr] [ay] [$S] [*S] [GQ] [ef] [5d] [9d] [fw] [hr] [2G] [6I] [9p] [GQ] [5G] [9h] [Gw] [hr] [6f] [0p] [ef] [ST] [9dG] [de] f [Gy] [dI] [6fS] [0S] d [ef] [ST] [7ad] [aQ] S [dr] [ay] [$pS] [*j] h [GQ] [ef] [5ad] [9h] G [fw] [hr] [2Gp] [6d] f [9G] [jQ] [5hk] [9k] j [hw] [kr] [6fS] [0j] h [eG] [fT] [9dG] [de] S [dy] [Ip] [6fp] [0p] a [eS] [pT] [7ad] [dQ] f [dGr] [dy] [$GS] [*G] f [dQ] [eS] [5ao] [9a] p [aw] [rS] [2dp] [6G] f [9d] [GQ] [5ah] [9d] S [aw] [rS] [6dfp] 0 [eS] T [9dGp] e y [GI] [6G] [0h] [eG] [fT] [7d] Q r [dy] [$d] [*f] [dQ] [eS] [5ao] 9 w r [2d] 6 [9p] Q [5ao] 9 w r [6p] 0 e [ST] [9dGj] e y [GIj] [6Gj] [0hk] [eGj] [fhT] [7dG] Q r [dGy] [$dG] [*fh] [dGQ] [efS] [5ad] [9s] [aw] [rs] [2d] 6 [9p] Q I [5d] [9s] [aw] [rs] [6pS] 0 e [ST] [9dIp] e y [Ip] [6p] [0a] [ep] [oT] [7I] Q r [Iy] [$I] [*o] [IQ] [eu] [5d] [9s] [aw] [rs] [2d] 6 [9p] Q p [5d] [9s] [aw] [rs] [6d] 0 [eS] T [9p] e y [Ip] [6p] [0a] [ep] [oT] [7dS] Q [adr] y $ * [pQs] e [5ap] 9 [ow] r [2dp] 6 [9p] Q [5ao] 9 w r [6pu] 0 e T [9p] e [dGpy] I 6 0 [ef] T [7dIS] Q [dkrz] y $ * [fjlQ] e [5djk] 9 [hw] r [2Gjz] 6 [9dGj] Q [5dhk] 9 w [fr] [6fjS] 0 [eh] T [9Gjp] e y I [6p] 0 e [oT] [7GI] Q r y [$G] * Q [ef] [5dh] 9 w r [2Gj] 6 [9dy] Q [5ad] 9 w [fr] [6fu] 0 e [pST] - - [26Qy] I p d]==],
+	},
+	{
+		id = "turkish-march",
+		cat = "Classics",
+		name = "Turkish March (Rondo Alla Turca)",
+		by = "Mozart",
+		step = 0.115,
+		tokens = [==[[*r] e W e [6t] - [80] - [80y] t [80r] t [6eu] - [80] - [80i] u [80Y] u [6a] p [80O] p [680a] p [80O] p [6s] - [80] - [680p] - [80s] o [30pa] - [370I] - [37uo] - [70Ip] [op] [30a] - [30Ip] 7 [37uo] - [70Ip] o [3pa] - [370p] - [37uo] - [7YI] - [3u] - - r e W e [6t] - [80] - [80y] t [80r] t [6u] - [80] - [80i] u [80Y] u [6a] p [80O] p [6a] p [80O] p [6s] - [80] - [80p] - [80s] o [3pa] - [37Ip] - [37uo] - [70Ip] [op] [3a] - [37Ip] - [70uo] - [70Ip] o [3pa] - [37Ip] - [7uo] - [7YI] - [3u] - - [tu] - [yi] - [1uo] - [8uo] - [3p] o [80i] u [5ry] - w - [tu] - [yi] - [1uo] - [8uo] - [3p] o [0i] u [5ry] - - [et] - [ry] - [6tu] - [6tu] - [1i] u [8y] t [3Wr] - 0 - [et] - [ry] - [6tu] - [6tu] - [1i] u [8y] t [3Wr] - - r e W e [6et] - [80] - [80y] t [80r] t [6u] - [80] - [80i] u [80Y] u [6a] p [80O] p [6a] p [80O] p [4s] - [6(] - [4(p] - [6(a] - [3s] - [60a] - [2p] - [47O] - [1p] - [36u] - [2i] - [47y] - [36t] - [36] r [3%t] [rt] [3%r] e r [6e] - - [tu] - [yi] - [1uo] - [8uo] - [3p] o [0i] u [5ry] - w - [rtu] - [yi] - [1uo] - [8uo] - [3p] o [0ui] u [5ry] - - [et] - [ry] - [6t] - [6tu] - [1i] u [8y] t [3Wr] - 0 - [et] - [ry] - [6tu] - [6tu] - [1i] u [8y] t [3Wr] - - r e W e [6t] - [80] - [80y] t [80r] t [6u] - [80] - [80i] u [80Y] u [6a] p [80O] p [6a] p [80O] p [4s] - [6(t] - [6(p] - [6(a] - [3s] - [60a] - [2p] - [47O] - [1p] - [36u] - [2i] - [47y] - [36t] - [36] r [3%t] [rt] [%r] e r [6e] - - [ep] - [6ra] ! 3 [6TS] - 6 - [6ep] - [6ra] [!6] 3 [6TS] - [6ra] - [6eTp] - [6WO] [$6] [2QyI] - [2WO] [@$] [@6ep] - [@ra] [3%7] [3WuO] - [30u] - [3erp] - [3ra] [!6] 3 [6TS] - 6 - [6ep] - [6ra] 6 [!3] [6TS] - [6ra] - [6ep] - [6WeO] 2 [$6] [2QyI] - [2ra] [3%] [7O] [3W] - [30u] - [6ep] - - [6ep] - [6ra] [!3] [6TS] - [6e] - [6ep] - [6ra] [!6] 3 [6TS] - [6era] - [6ep] - [6WeO] [2$] 6 [2QI] - [2WO] [@$] 6 [@ep] - [@ra] 3 [%7WO] 3 - [3%0u] - [3ep] - [3ra] [!6] 3 [6TS] - 6 - [6ep] - [6ra] [!6] 3 [!6TS] - [6ra] - [6ep] - [6WO] [$E] 6 [26QI] - [29ra] [3%] [37O] W - [30ru] - [6ep] - - S d [60eS] a [$p] a [6*p] O [6*I] p [6*O] I [%i] I [7*O] i [7*T] Y [7*i] T [$I] i [6*I] O [6*p] O [$6*p] a [4S] s [%*S] s [%*S] d [%*S] a [$p] a [6*p] O [6*I] p [6*O] I [%u] I [*0O] u [*0T] Y [*0u] T [%Y] u [(QI] Y [(Qt] T [(QY] t [*0T] - - S [0d] S a [$p] a [6*p] O [6*I] p [6O] I [%i] I [7*O] i [7*T] Y [7*i] T [$I] i [6*I] O [6*p] O [6*p] a [4S] s [%*S] s [%S] d [%*S] a [$p] a [6*p] O [6*I] p [6*O] I [%u] I [*0O] u [*0T] Y [*0u] T [%Y] u [(QI] Y [(Qt] T [(Y] t [*0T] - - u y T r [6e] r [*0T] y [*0u] I [*0O] p [7p] O [90I] u [%u] y [90T] r [6e] r [*0T] y [*0u] I [*0O] p [3P] - [3%9a] - [3%9u] y [%9T] r [6e] r [*0T] y [3*0u] I [*0O] p [7p] O [90I] u [%u] y [90T] r [6eT] u [$e] T [2r] y [3W] r [6e] - [6e] - S d S a [$p] a [6*p] O [6*I] p [6*O] I [%i] I [7O] [*i] [7T] Y [7*i] T [$I] i [6*I] O [6*p] O [$6*p] a [!S] s [%*S] s [!5*S] s [$*S] [1P] [7d] S [$7d] S [$7d] S [$7d] S [7d] S [%7a] p [%7O] p [%7a] O [!p] a [$6S] p [!i] I [%7O] i [$6I] - - u y T r [6e] r [*0T] y [*0u] I [*0O] p [7p] O [90I] u [%u] y [0T] r [6e] r [*0T] y [6*0u] I [6*0O] p [3P] - [3%9a] - [3%9u] y [%9T] r [6e] r [*0T] y [*0u] I [*0O] p [7p] O [90I] u [%u] y [90T] r [6T] u [$e] T [2r] y [3W] r [6e] - [6e] - S d S a [$p] a [6*p] O [6*I] p [6*O] I [%i] I [7*O] i [7*T] Y [*i] T [$I] i [6*I] O [6*p] O [6*p] a [!S] s [%*WS] s [5*S] s [$*S] P [7d] S [$7d] S [$7d] S [$7d] S [7d] S [%7a] p [%7O] p [%7a] O [!p] a [$6S] p [!i] I [%7O] i [$6I] - - [ep] - [ra] 6 ! 3 [6TS] - [6e] - [6ep] - [6ra] 6 [!3] [6eTS] - [6era] - [6ep] - [6WO] 2 [$6] [26QI] - [2WO] [@$] [@6ep] - [@ra] [3%] [37WO] - [30Wu] - [3ep] - [3rua] [!6] [3S] [6Tp] - [6e] - [6eTp] - [6ra] [!3] [6TS] - [6ra] - [6ep] - [26WO] $ [26QI] - [2rya] 3 [%7] [3WO] - [30u] - [6ep] - - [6ep] - [6ra] ! [30] [6eTS] - [6e] - [6ep] - [6ra] 6 [!3u] [6TS] - [6ra] - [6ep] - [6WO] 2 $ [26QI] - [2WO] [@$] [@6ep] - [@ra] [3%] [37WO] - [30u] - [3eup] - [3ra] 6 [!3] [6eTS] - [6e] - [6ep] - [6ra] 6 [!3u] [6TS] - [6ra] - [6ep] - [6WeO] [2$] [26QI] - [2ra] % [37WO] - [30u] - [36p] - - r [0e] W e [6t] - [80] - [80y] t [80r] t [6u] - [80] - [80i] u [80Y] u [6a] p [80O] p [6a] p [80O] p [60s] - [80] - [80p] - [80s] o [30pa] - [70I] - [70uo] - [70Ip] o [3pa] - [370p] - [70uo] - [70Ip] [op] [3a] - [70Ip] - [7uo] - [7YI] - [30u] - - r e W e [6t] - [80e] - [80y] t [180r] t [6u] - [80e] - [80i] u [80Y] u [6a] p [80O] p [6a] p [80O] p [6s] - [80e] - [80p] - [80s] o [3pa] - [370I] - [37uo] - [70Ip] [uo] [3pa] - [37Ip] - [70uo] - [370I] o [30pa] - [370p] - [7uo] - [7YI] - [30u] - - [tu] - [8yi] - [1uo] - [8uo] - [3p] o [0i] u [5ry] - w - [tu] - [yi] - [18uo] - [8uo] - [3p] o [0i] u [5ry] - - [et] - [ry] - [6tu] - [6tu] - [1i] u [8y] t [3Wr] - 0 - [et] - [ry] - [6tu] - [6tu] - [1i] u [8y] t [3Wr] - - r e W e [6t] - [80] - [80y] t [80r] t [6u] - [80] - [80i] u [80Y] u [6a] p [80O] p [6a] p [80O] p [4s] - [6(] - [6(p] - [6(a] - [3s] - [60a] - [2p] - [47O] - [1p] - [36u] - [2i] - [47y] - [36t] - [36] - [%r] [3t] r [%t] r e r [6e] - - [tu] - [yi] - [1uo] - [8uo] - [3p] o [0i] u [5ry] - w - [tu] - [yi] - [1uo] - [8uo] - [3p] o [0ui] u [5ry] - - [et] - [ry] - [6tu] - [6tu] - [1i] u [8y] t [3Wr] - [30] - [et] - [ry] - [6tu] - [6tu] 8 [1i] u [8y] t [3Wr] 8 - - r e W e [6t] - 0 8 [80y] t [80r] t [6u] - [80] - [80i] u [80Y] u [6a] p [80O] [pa] [6a] p [680O] p [4s] - [6(] - [46(p] - [6(a] - [3s] - [36a] - [23p] - [47O] - [13p] - [6u] - [2i] - [47y] - [36t] - [36] - r [3%t] r t [3%r] e r [6e] - - e p [6r] ! [3a] [6eT] S [6e] - [6e] p [6r] [!3a] [6T] S [6r] a [6e] p [26W] [$O] 6 [2Q] I [2W] [@$O] [@6e] p [@r] [3a] 7 [3Wu] O [30] u [3e] p [3r] [6a] [!3] [6e] S [6e] - [6e] p [6r] [!a] 3 [6eT] S [6r] a [6e] p [6W] [$O] 6 [2Q] I [2r] 3 [%7a] [3Wu] O [30] u [6ep] - - e p [6r] [!a] [3T] 6 S 6 - [6e] p [6r] [!6a] [30] [6eT] S [6r] a [6e] p [6W] [$6O] [2Q] I [2W] [@$O] [@6e] p [@r] a [37W] O [30] u [3e] p [3r] [!6a] [36T] - S 6 - [6e] p [6r] [!6a] 3 [6T] S [6r] a [6e] p [6W] [$O] [6Q] 2 I [2r] [Wa] [37] [3W] O [30] [!6u] [3ep] 6 - - [6e] - [6TS] 3 - [!6e] [!S] 3 [6TuS] - 6 - [36] - 6 [!3] [6TuS] - 6 - 6 - [6e] 6 [!3] [6ed] S [6a] S [6d] S [6a] [2$] [6S] [2yId] - 2 - 2 - 2 [!6] [36ud] - [6upd] - [6upd] - [6upS] [3%] 7 [3uOa] - 3 - 3 - [3uf] 6 [!3] [6TuS] - 6 - 6 - 6 [!6] 3 [6TuS] - 6 - [36] - 6 [!6] 3 [6d] S [6a] [3S] [6d] S [6a] [$S] [26] [Ipd] - [29] - [29] - [29] [!6] [3uSd] [6p] - 6 - 6 - 6 3 [%7] [3uOS] - [3uOS] - [3uOS] - [3ruS] - [6p] 0 * [0u] [6pS] - 0 [*S] 0 [6up] [0S] * 0 6 0 * [0u] [6p] S 0 * 0 6 0 * 0 [6d] [0S] [*a] [0S] [6d] [0S] [*a] [0S] [6d] Q 9 Q 6 Q 9 Q [6d] S 0 [*Sd] 0 [6Sd] 0 [*Sd] 0 [3a] 0 7 0 3 0 [7f] [60] ! [30] [6TuS] - 6 - 6 - 6 [!6] 3 [6TuS] - 6 - 6 - 6 [!6] [3epd] 6 S [6a] [3S] [6d] S [6a] [2$S] [26I] [pd] - 2 - 2 - 2 [!6] [36] [upS] - 6 - 6 - 6 [3%] 7 [3uOS] - [3uOS] - [3uOS] - [3uaS] 6 [!3] [6Tp] - [6e] - 6 - [6TS] [!6] 3 [6ep] - [6e] - [6e] - [6uf] [!3] [6ep] - [6e] - [6e] - [6eS] ! [36] [ep] - [6eS] [!36] [6ep] - [6euf] - [6ep] - - [!36p] - - [!36p]]==],
+	},
+	{
+		id = "nocturne-9-2",
+		cat = "Classics",
+		name = "Nocturne Op. 9 No. 2",
+		by = "Chopin",
+		step = 0.25,
+		tokens = [==[E - [@o] [5^(] [^(w] @ - [%9i] - [79Wo] [@wi] [5^(] [^(w] [2Y] - [5(] - [^(wE] - [1Eo] - [50] - [3^0w] T t r t [1s] - [50] [80Eo] - [4P] [4*T] [^0] [4O] [48] - [4%8o] - [^i] - [49] [^9W] [7o] - [5q] - [qwy] 9 - [1Y] - [5(] [8(w] [6t] - [$(] - [8(Q] - [^E] - [4(Ed] - [^(Ws] - [^P] O [4^9o] O [^9Wt] y [@^wY] - [5^(] [^(w] [@wE] - [5(] - [@^(w] - [@o] - [5(] - [^(w] - [@i] [Eo] i o [%9i] u [79Wi] o [@i] - [5(Y] [^(w] 2 i Y i [5(Y] y [5^(Y] i [1o] r [5t] 0 T [^0wt] i [1u] O [5^0o] S [580s] o [4P] [4*] [^*0] [4O] [48] - [%8qo] - [^i] o i o i [49o] i o i o i o i [^9Wo] i u i [7o] - [5qo] [59qy] [1Y] - [5(Y] - [8(w] - [6t] - [$(] - [$8(Q] - [^E] - [4^(d] - [^(Ws] - [^EP] - O [49o] O O [^9Wt] y [@^wY] - [5^(] [^(w] [@w] - [5(wy] - Y [^w] - [^i] q - [49] [^9q] [^o] [4^9] - [^9qi] [6i] 8 4 [8q] [6t] [48] - [8q] - Y % - [@8Y] [%8(Y] - [%Y] - [@7y] Y [%7] [(i] - Y [@wY] - [5(] [^(w] [@E] [5(] [^(w] - [3P] - [3*] [^*w] [3p] [3^8] [^8wo] [4ei] [48(] [8(e] [5Ey] [59] [^9E] [1wY] [5(] - [8(w] [4ey] - [4(et] [8(qe] [^9qE] [6(Qr] - [%0r] - [50Et] - [48(t] - [^qWy] - - w E Y @ o - [5(] - [^(] [we] E [@r] E [%9T] y [Wo] ^ - i [@i] - [5(] - [^(wY] [29] i Y i [5Y] ( y [^(] [wY] i [1o] r [50t] T [5^0t] i [1u] O [50o] S [80Es] o [4P] [4*T] [^*0] [4O] [48] - [%8qo] u i ^ o i o i [io] o [49i] o i o i o i o [9i] [^qio] i u i [7o] - [5qwo] - [59wy] - Y - [5(] - [8(w] - [6t] - [$(] - [$8(Q] - [^E] - [4(d] - [4^(W] S - [^s] - a P p [49O] i y r [^WE] y o i Y [@wY] - [5(] [^(w] [@w] - [5(y] [(wY] ^ [^i] [49] [^9q] [^o] [49] [^9i] [6i] [48] [8q] [6t] [48] [8q] - [%Y] ( - [@8Y] Y [%8(] Y [%Y] [@7y] Y [%7r] [@i] - Y [@Y] [5^(] [^(w] [@E] [5(] [^(w] [3P] - [3*] ^ [^*w] [3p] [38] [^8wo] [4ei] [48(e] [8(e] [5Ey] [59] [^9E] [1wY] - [5(] - [8(w] - [4ey] - [4(qe] [qey] 8 [9qE] ^ [6(Qr] - [%0r] - [50Et] - [48(t] - - [^qWy] - - w E Y @ o [5(E] ^ ( [we] E [@r] E [%9T] y [9o] [^W] i [@i] - [5(] - [^(wY] [29] i Y i [5(Y] [^y] ( [wY] i [1o] r [50t] T [5^0t] i [1u] O [50o] S [80Es] [Eo] o [4P] - [4*] - [^*0] [4O] [48] - [%8qo] - u [^i] o i o i o [49i] o i o i o i [9Wo] [^i] o i o i u i [7o] - [5qo] - [9qwy] [1Y] [5(] - [8(w] - [6t] - [$8(] - [(Q] - [^E] - d [4(] S ^ ( [Ws] - a [^P] p O [49] e E r ^ t T W y o i Y [@Y] - [5(] - w [^(] @ [5(] - [@^(w] - [@Y] - [%7(W] [7(W] [@Wi] [%(Y] 7 [7(Wi] [@o] [5^(] - [^(w] @ [5^(] - [^(w] - [@Y] - [%7(] [7(W] @ i [%7(] Y i Y [7(W] i Y i @ o - [5^(] ^ [(Y] w i Y [^y] [5Y] [@(D] - [5(d] [ws] ^ [@EP] - [49] - [^Wp] O [@(] - [49t] [^Wy] [@Y] - [5(i] Y i Y [^wy] Y Y [6h] - [4(g] - D [48(d] s [^a] - [4(P] - [^(Wp] - [^p] O [4^9O] o [^9Wo] - i [@wY] - [5(] - [^w] @ [5(] - [^(w] - [%Y] - [@7] % [%7(] - [7(W] i Y [%7(] i Y [@%7i] Y i [@o] [5(] [^(w] @ [5(] [@^(w] [%Y] [@7W] E W E [%7(W] w [@%7W] r [@%7W] O [@%7D] - g [@h] [5(DZ] - [^(wD] 6 [4(dz] - [8(ql] [^ak] [4(PJ] [^(Wj] [7OH] [5qoh] [9qwd] [1YD] [58(D] [58(w] 6 - [48(g] - [8(qs] - [^ak] - ^ 4 % 9 ^ q W - [yPJ] - - k - J l j k J l j k J l j k J l j k J l j k J l j k J l j k J l j k J l j k J l j k J l j k J l j k J l j k J l j k J z l J j H h g d D s P - O - t - - y - - [@wY] - [^wE] - [^o] [wY] [@(] [^wE] - [^wo] [@wY] - [^wE] - [^o] [@wY] - [^E] - [^wo] - [@wY] - - [(EoD] - - [@^(]]==],
+	},
+	{
+		id = "clair-de-lune",
+		cat = "Classics",
+		name = "Clair de Lune",
+		by = "Debussy",
+		step = 0.25,
+		tokens = [==[[ou] [fh] [fs] [iO] [ad] [fs] [ad] [ou] [ps] [ad] [ps] f s [iy] [ao] [ps] [ao] [ity] p a p d p [iory] p o [ety] i o i [ruWy] [etw] u i u p u [qy] u y [0ew] t y t [9qrw] 5 1 [0w] [ou] [fh] [fs] [48] [8deipqt] f d [38] [0ostw] [dy] [hostu] [fstuw] [48] [8deipqt] f d s 5 [0Eost] [dy] [Efjptu] [ho] [fu] 6 [0depuy] f d [st] p 2 [fijpux] [dijpyz] [dijpyz] [dijpyz] [ijlpst] [ijlpst] [ijlpst] [agijkpr] [agijkpr] [agijkpr] [ijlpst] [egijpt] [26] [fijpux] [cdgijp] [fijpux] [dijpyz] [fijpux] [dijpyz] [ijlpst] [dijpyz] [ijlpst] [ijkpr] [iptz] [jls] [egijpy] 5 [giq] [dhorwy] [akr] [egijpy] [giq] % [adgiqry] [adgiqry] [adgiqry] [adgiqry] [adhorwy] [adgiqry] 6 [egiqst] [how] [lst] [egijpt] [giq] 7 [degipqy] [degipqy] [degipqy] [degipqy] [afhoruw] [degipqy] [18] [egipqst] [how] [dyz] [gijlpst] [ejp] [29] [egijpt] [egijpt] [egijpt] [egijpt] [ahkory] [egijpt] [ijlpst] [dijpyz] u o s f h l v Y o p s D h l v y i o s d h l v w y i a o d h [1ou] 5 8 0 w t 3 7 0 w r u [5oP] ( w E [sY] o [1ou] 5 8 0 w t 3 7 0 w r u [5oP] ( w E o Y [1su] 5 8 0 [dow] t [fsu] o u t w 0 [suw] 0 8 5 [8fs] 5 [2dG] 6 [9fs] Q [eps] y [Ips] y [eu] Q [9t] 6 [2t] 6 9 [eQ] 9 6 [5p] 9 q e r i 4 8 q e t i [3a] 7 0 w [for] u [5p] 9 q e r i 4 8 q e t i [3a] 7 0 w [for] u [2g] 6 9 q e y i i p [fu] i p [ST] i p [dy] i p [jT] i p p g j y i p p g j [hrw] Y o a D h [8fh] w t u o s [0w] r u o a f [EhJw] Y o P [Dl] h [8fh] w t u o s [0w] r u o a f [EhJw] Y o P h D [Elt] Y o [Ps] h D [tYZ] o P [Ds] l h [ovY] P s [Dh] Z J [ov] O s h l H [ci] O s g l H [iu] O s g l H [ciY] O s g l H [iy] O s g l H [tVY] O s D l l [Eg] y i i s O W t Y i s O [Hw] t Y O [Dl] H [lqZ] t [JYz] i [HlO] s [DhJ] g D [gHs] O i Y i [DhY] t [dgW] q [4Ds] 8 [(dP] q [OsW] t [oPY] t [iOW] q [(oY] 8 [4W] 8 [4iy] 8 [4tY] 8 [5qty] 9 5 9 [5w] 9 [5e] 9 5 9 [5t] 9 [5iry] 9 5 9 [5ipy] 9 [5qty] 9 5 9 [5w] 9 [5e] 9 5 9 [5t] 9 [5iry] 9 5 9 [5ipy] 9 [5t] 2 [5afo] 9 [5dip] 9 [iptw] 9 [ew] y [tw] 9 [eiow] 9 [5r] 9 [5y] 2 [5ipt] 2 [5afo] 9 [5dip] 9 [iptw] 9 [ew] y [tw] 9 [eiow] 9 [rw] 9 [wy] 9 [dqt] y i p [iw] y e y i p [it] y [gr] y i p [aj] d [dqt] y i p [iw] y e y i p [it] y [gr] y i p [aj] d [iz] p s d g j i p s d g k i p s d g j i O s d g H [il] O s d g J [iz] O s d g H u o a f h k [vx] [ux] u O [akz] d [flx] H [kz] u u o [jlp] s [fkz] h [jl] [lx] u [jl] y i [hko] a [djl] g [hk] y t y [gij] p [hks] d [gj] z j [fhr] y u o a j h 7 q [deg] r [fhy] i [dgp] [0fOry] w e [fst] u [dgo] p [fs] j f [dqs] e t y f d 0 w [eps] t [adu] o [ps] [9aoqr] 5 [15] [0w] [ou] [Efh] [fs] [48] [8deipqt] f d 5 [0ostw] [dy] [Efhotu] [fstu] 6 [0depuy] f d [st] 3 [tw] y [ptu] [tuw] 2 [eit] o [9ips] [ipty] 5 [ipr] 9 a [afho] [iorw] 1 5 8 0 w t 3 7 0 w r u 1 5 8 0 w t 3 7 0 w r u [5oP] ( w E Y i [osY] 8 w t u o s 0 r u o a f 8 w t u o s 0 r u o a f [hJw] E Y o P D l [hJw] E Y o P D l [5Z] [1vx] 5 8 0 w t u o s f h l t o s f h l x v]==],
+	},
+	{
+		id = "gymnopedie",
+		cat = "Classics",
+		name = "Gymnopédie No. 1",
+		by = "Satie",
+		step = 0.32,
+		tokens = [==[5 [79Q] - 2 [6*Q] - 5 [79Q] - 2 [6*Q] - 5 [79QI] p [2o] [6*QI] [2T] [5r] [79QT] y [2e] [6*Q] - [5Q] [79Q] - 2 [6*Q] - 5 [79Qr] - 2 [6*Q] - 5 [79QI] p [2uo] [6*QI] [7T] [5r] [79QT] y [2e] [6*Q] - [$T] [6*Q] - [7I] [7Q] - [30] [57] - 3 [79w] - 2 [469] - [6e] [368r] t [2u] [570y] r [2y] [257t] r [2y] [1369] - 2 [1$69] y [2u] [468i] o 2 p [680t] y [2u] [257y] r [2y] [1369] - 2 [1$69] y [3o] [370w] - [$I] [6*Q] - [7r] [79Qe] r [3T] [3*0y] u [3T] [6*Qy] u [3Q] [679] [379] [560] - - [26y] - - 5 [579W] - 2 [6*Q] - 5 [79Q] - 2 [6*Q] - 5 [79QI] p [2o] [6*QI] T [5r] [79QT] y [26e] [6*Q] - [5Q] [79Q] - 2 [6*Q] - 5 [79Q] - 2 [6*Q] - 5 [79QI] p [2uo] [6*QI] [7T] [5r] [79QT] y [2e] [6*Q] - [$T] [6*Q] - [7I] [79Q] - [30] [357] - 3 [79w] - 2 [469] - [6e] [6r] t [2u] [570y] r [2y] [257t] r [2y] [1369] - 2 [1$69] [Qy] [2u] [68qi] o 2 p [680t] y [2u] [257y] r [2y] [1369] - 2 [1$69] y [3o] [370w] - [3i] [69q] - [3r] [68qt] [3i] [3u] [380y] t 3 u [68qy] [78t] [30q] [2679] [379] [560] - - [26y] - - 2 - - * 0 e T u I [uO] Y r W ( 7 6 * Q e T Y u r [Wu] 0 7 % $ 6 * T Q e [3I] 6 * T Q e @ 6 * T Q e [!I] 6 0 p e [eT] [67] $ 6 [*p] ( Q e [eT] Y T [rO] [eI] 3 7 [3u] [7YI] % T [7u] r % T [3W] [17r] Q [3W] [0E] ! [7W] [3(] [%7] * % [3*] ! 7]==],
+	},
+	{
+		id = "minuet-g",
+		cat = "Classics",
+		name = "Minuet in G",
+		by = "Bach / Petzold",
+		step = 0.25,
+		tokens = [==[[5y] - [5w] e r t [7y] - [7w] - [7w] - 8 t r t y u I [7o] - w - [7w] t r [6t] - y t r e [5r] - t r e w [9Q] - [7w] e r w [9r] e 2 8 7 6 y - [7w] e r t y - [7w] - 5 - [8u] t r t y u I o - [8w] 7 6 5 t r t - y t r e r - t r e w e - [9r] e w Q w - - 5 - [5y] - w e r t [7y] - w - [7w] - 8 t r t y u I [7o] - w - w t r t - y t r e [5r] - t r e w [7Q] - [7w] e r w [9r] e 2 8 7 6 y - w e r t y - [7w] - [5w] - 8 t r t y u I o - [8w] 7 6 5 t r t - y t r e r - t r e w e - [9r] e w Q w - - 5 - [5a] - o p a o [$p] - y u I y [3o] - [5u] I o y [6T] - r T e - [6e] r T y u I [7o] - [7I] - [*u] - [9I] - [$e] - [6T] - [9y] - 2 - 8 - [7y] - [7w] Q w - 8 - 0 Q w - [7y] - [6t] - [5r] - [9e] w Q w e - [29] 0 Q w e r t - r t r - [$e] - [5r] y o - [2Q] - [2w] - 2 - 5 - [5a] - o p a o p - y u I y o - [5u] I o I T - r T e - [6e] r T y u I o - [9I] - [*u] - [9I] - [$e] - [6T] - [9y] - 2 - 8 - [7y] - [7w] Q [7w] - 8 - 0 Q w - [7y] - [6t] - [5r] - [9e] w Q w e - [29] 0 Q w e r t r t r - [$e] - [5r] y w - [2Q] - [5w] - - 2 - - 5 - - 8 0 w t u w t u 8 0 w t u w t u 8 9 e y y e y i 8 9 e y i e y y 7 9 w y i w y i 7 9 w y y w y i 8 0 w t u w t u 8 0 w t u w t u 8 0 e u p e u p 8 0 e u p]==],
+	},
+	{
+		id = "prelude-c",
+		cat = "Classics",
+		name = "Prelude in C (BWV 846)",
+		by = "Bach",
+		step = 0.25,
+		tokens = [==[8 0 w t u [7w] t u 8 0 w t u w t u 8 9 e y y e y i 8 9 e y y e y y 7 9 w y y w y i 7 9 w y y w y i 8 0 w t u w t u 8 0 w t u w t u 8 0 e u p e u p 8 0 e u p e u p 8 9 Q e y [Qy] e y 8 9 Q e y y e y 7 9 w y o w y o 7 9 w y y w y o 7 8 0 w t 0 w t 7 8 0 w t 0 w t 6 8 0 w t 0 w t 6 8 0 w t 0 w t 2 6 9 Q t 9 Q t 2 6 9 Q t 9 Q t 5 7 9 w r 9 w r 5 7 9 w r 9 w r 5 ^ 0 w T 0 w T 5 ^ 0 w T 0 w T 4 6 9 e y 9 e y 4 6 9 e y 9 e y 4 % 9 q r 9 q r 4 % 9 q r 9 q r 3 5 8 w t 8 w t 3 5 8 w t 8 w t 3 4 6 8 q 6 8 q 3 4 6 8 q 6 8 q 2 4 6 8 q 6 8 q 2 4 6 8 q 6 8 q 5 2 5 7 q 5 7 q 5 2 5 7 q 5 7 q 1 3 5 8 0 5 8 0 1 3 5 8 0 5 8 0 - 1 5 ^ 8 0 ^ 8 0 1 5 ^ 8 0 ^ 8 0 4 4 6 8 0 6 8 0 4 4 6 8 0 6 8 0 $ 1 6 8 ( 6 8 ( $ 1 6 8 ( 6 8 ( % 4 7 8 9 7 8 9 % 4 7 8 9 7 8 9 5 4 5 7 9 5 7 9 5 4 5 7 9 5 7 9 5 3 5 8 0 5 8 0 5 3 5 8 0 5 8 0 5 2 5 8 q 5 8 q 5 2 5 8 q 5 8 q 5 2 5 7 q 5 7 q 5 2 5 7 q 5 7 q 5 @ 6 8 Q 6 8 Q 5 @ 6 8 y 6 8 Q 5 3 5 8 w 5 8 w 5 3 5 8 w 5 8 w 5 2 5 8 q 5 8 q 5 2 5 8 q 5 8 q 5 2 5 7 q 5 7 q 5 2 5 7 q 5 7 q - 1 1 5 ^ 0 5 ^ 0 0 1 5 ^ 0 5 ^ 0 1 1 4 6 8 q 8 6 8 6 4 6 4 2 4 2 1 7 w r y i y [7r] y r w - r - 9 - [qi] - q 0 q 0 - 9 - - [1t] - - 7 - - r - - [5r] - - [50] - - [50] - - [50] - - [50] - - [50] - - [5t] - - [50] - - [$r] - - [60] - - [60] - - [60] - - [6(] - - [$(] - - [$t] - - [6(] - - [4r] - - [4(] - - [4(] - - [4(] - - [49]]==],
+	},
+	{
+		id = "prelude-em",
+		cat = "Classics",
+		name = "Prelude in E Minor Op. 28 No. 4",
+		by = "Chopin",
+		step = 0.3,
+		tokens = [==[7 - r [570r] [570] [570] [570] [570] [570] [570t] [570] [$60r] [$60] [$60] [$60] [$6(] [$6(] [$6(t] [$6(] [46(] [46(] [46(] [46(] [469] [469] [4%9t] [4%9] [3%9r] [3%9] [3%9] [3%9] [359] [359] [35*E] [35*] [358e] [358] [358] [358] [3$8] [3$8] [3$8] r [3$68] - [3$8e] [3$68] [3$68] [3$68] [@$8] [@$8] [@$8r] [@$8] [2$8e] [2$8] [2$8] [2$8] [2$8] [2$8] [2$8r] [2$68] e [248] e [248] [248] [248] [247] [247] [247W] [247] - [137] [137] [1368] [136r] [136y] [136t] [1360] [136e] - [367Q] [367] [@67] [@67] [136] [136] [136e] [136] [1@67] [@67] [@67] [@67] [136] [136] r [136e] [136] [1@67] Q 8 7 ( Q [7y] [^t] r [570r] [570] [570] [570] [570] [570] [570t] [570] [$670] [$60] [$60] [$60] [46(] [46(] [46(t] [46(] [@4%(] [4%(] [4%9] [4%9] [3%9] [3%9] [3%9t] [3%9] [359r] [359] E [35*] E r E [35*] e E [!3^] o [!3^] [136I] [136] u [7u] [68QY] [68Qe] [68Qe] [57(Q] [57u] [57o] [57r] [680y] [680t] [6u] 0 [3$8] e [37Q] [37] [136] [136e] [37Q] [37] [37] [37] [136] [136] [17r] [136e] [136] - [37Q] [37] [37] [37] [@7] [@7] [@67] [@67] 0 [1580] [15] [15] [15] [1^8] [1^8] [136Q] [136] - [367u] [367] [3%7] [3%7] % [357] [357] [357Q] [357] - [15^0] - - [370] - - [@$7(] - - [370] - - E [@o] [5(] [^(w] @ [%9i] [%79o] [@i] [5(] [^(w] [2Y] [5(] [^(wE] 1 o [580] [^0wt] T [Et] r t 1 s [580] [80Eo] [4P] [4*] [^*0] [4O] [48] [%8qo] [^i] [49] [^9W] [7o]]==],
+	},
+	{
+		id = "waltz-am",
+		cat = "Classics",
+		name = "Waltz in A Minor B.150",
+		by = "Chopin",
+		step = 0.25,
+		tokens = [==[0 - - [6e] - r - [6t] 3 - [3t] - y 2 u i - - [6q] - [5r] t y q p o i u i [1u] Y u - [50] - [6e] r t - [6t] - [2y] - u - i q - q q q q r t y p [5o] r - [1t] - - [50] - - [80] - - [6e] - e t - [6t] - y 2 u i - [6q] - - [5r] t y p o i u i u Y - [5u] - [50] - [6t] y u - [6u] - [2i] 2 o - [6p] - - [6q] - - [5o] - - I q o o q i - [1u] - - [10] - - [50] - - u 3 I O p [3a] s a s a 6 j u a p p k p O u 3 g u u i u 6 u e r [3e] - - [30] W r W O a O H k [39] - l k l k j f 6 k j j j 3 H f [39] x - [3x] - - [6j] - - [60] - - [30] - - [3u] I O p a 9 s a l [6k] j s a p p a p O u [ig] u u i u [tu] e 6 r e - - [30] W r W O a f H 2 k [37] l l k j [6f] 3 k j - j [3j] H f 3 x - [3x] - - [6j] - - [60] - - [30] - - [6e] r t - [6t] e - [2y] u - [2i] q - [2q] - [5q] t y p o i [ui] u Y u - [5w] - [6t] y u - [6u] - [2i] o p - [6e] - [7Y] u [6I] - - [6I] - - [3O] - p - [3a] - - [3a] - S d 9 G [9f] % d S d [6S] a S a S 6 I u I u y W I u - u [6I] u u e I [6u] - [3a] S d % [OG] f d S d [uS] a S O p 6 I u I u y W I u 7 W e - - [60] - - 0 - - [6e] r t 0 - [60] - [2y] u - [6i] - [2q] - r 5 t y q p o i u i u Y - u 5 - 5 - [6t] y [6u] 8 - [6u] - [2i] o [6p] - - [6q] - - [7Y] u I [67] - I ( - - O 3 p - [3a] 9 - - [3a] S [%d] 3 G f 7 [ud] S d S a [3S] 6 O p 6 I u I u y [3W] y u 3 u I u T e I [6u] - [3a] S d 9 [OG] f 3 d S [6d] S a S * O p * I u [3I] u y W I [%u] 3 W - [6e] - - [60] - - 6 - 0 - 0 - - [6e] - r - [3t] - - [3t] - - [2y] - u - [6i] - - [6q] q r 5 - t [5y] y o i u [1i] u Y u 0 - [50] - [6e] r t - [6t] - - y 2 u - [6i] - - [6q] - - [5r] - t y 5 p [5o] o t - - [50] - - 0 - - [6e] r t - - [6t] - - y 2 u i 9 - [69] - - 3 u i u Y u a - y - t 6 - - [68] - - [68] - - [13] - [us] - [3a] p o i - [2u] - y [6T] y y y i [3i] u i u i u i u Y - u - [3i] - - W - - [6e] - - [30]]==],
+	},
+	{
+		id = "pathetique-2",
+		cat = "Classics",
+		name = "Pathétique Sonata (2nd Mvt)",
+		by = "Beethoven",
+		step = 0.25,
+		tokens = [==[8 % - @ - % - @ - ^ 5 ^ - 5 - @ - ( % 1 @ % - @ - [5^] 5 @ * ^ @ - 8 % @ - ^ 5 @ - W 8 - % - E 9 - % - ( [@5] - ^ - 5 ^ - [@5] - ^ - 0 5 ^ - q [!5] - ^ - 5 ^ ^ 5 @ 5 - 8 * ( % @ - % - @ - 6 4 - 1 @ - 1 - * 4 ! - 4 ! - [!@] - ^ ! ! - ! - ! % @ - [!%] - @ - % 1 - @ % 8 ( W - t 8 % [@(] 8 - [@(] - ^ 5 [@5] 5 - [@5] - Y % - W @ % - @ - 5 - [@E] T ( E - t [%W] W ( 5 E - W t - [%t] - P W - [%y] - [@Y] w - [5E] w [@E] w E - u w - [^E] - i w - [5E] - [^w] [!E] E w ( - [5w] t ( T Y 1 [@(] - [1W] - [1(] - e ( [48] - ( 1 - 4 - [WT] [^q] - [4*] q - [%*] - t [@*] - [@E] * * - [@*] - E * - [@(] - [5*] - [@(] - - [8W] % - - 8 t - - 8 - 8 8 - 8 - O 8 - [8o] i 8 - [5s] 8 - [38] - [38] - [38] - [48] - O [48] o - [%i] - [0t] ^ - [5^] ^ - [5^] - [%8] - [%O] 8 o i - [^Y] - [^E] [^W] - [^W] - [7W] - [7W] Y y t y i - [7W] Y Y 8 - [^8] - [%8] - [%w] ( - [^q] ( - [%(] - [%(] w q 0 q [%(] t r t y t E w o - [^w] - w ( Y y t [2E] e t E W q - [5(] @ - - ^ - 5 - ^ 5 @ - [@4] - 2 - [24] - 1 - [14] - [%7] - [4q] - [%^] - [@5] - - [%^] - 5 - ^ 5 - @ ( ( - 9 9 8 8 % 7 7 - ^ - [@^] - 3 3 - @ - @ - 2 - 2 @ - @ - 3 - 3 - @ - @ - 2 - 2 - ! - - 8 % - @ - % - @ - ^ 5 @ - 5 - @ - ( % 1 @ - % @ - [5^] - @ - ^ - @ - 8 % @ ( ^ @ - [8W] 4 % - E 9 % - ( 5 - ^ 5 - ^ - [@5] - ^ - 0 5 - ^ - q ! - ^ - 5 ^ - ^ 5 @ 5 8 * ( % @ - % - @ - [46] - [16] - @ - 1 - [^*] - [!^] - 4 - ! - [!@] - [@^] ! ! - [!@] - ! % - @ - [!%] - @ - 1 % - - ( - - W ( ( [%(] ( ( ( ( [7(] ( ( ( ( [^*] * * * * [6*] * ( ( ( [4(] ( ( ( ( r ( ( ( ( [7(] ( ( ( ( [@(] ( ( ( ( [2(] ( ( ( ( [7(] ( ( % 7 7 7 7 7 7 7 7 7 7 7 [6I] $ $ $ Y [6r] r % % % [%O] u u ^ ^ [!^] S P a 7 7 6 6 6 % % % % % % % % % % % % % 3 7 7 [%7] 7 7 7 % 7 7 7 7 7 [%7] 7 $ 6 6 6 7 7 7 7 [37] 7 7 7 7 [%7] 7 7 7 7 [%7] 7 7 7 7 [%7] 7 7 7 % [2%] % % % % [2%] % % % % [%^] 7 7 7 7 [27] 7 7 7 7 [!^] % ^ ! ! [!3] ! ! ! ! [!^] ! - - [%8] % @ % @ @ ^ 5 @ @ ^ 5 @ @ % 1 @ @ % @ @ ^ @ [@5] @ ^ @ @ % 8 @ 5 5 [@E] @ W % % [9E] 4 % % 5 ^ ^ 5 ^ ^ [@5] ^ ^ 5 ^ ^ 5 ^ ^ 5 ^ ^ ^ ! @ @ 5 @ 8 * [%(] 1 1 @ @ % @ @ @ 1 1 1 1 @ 1 1 * ! ! 4 ! ! ! 5 ! [!@] ! E % 5 ^ ! @ @ ! @ @ 1 @ % % % % W t % % % % % [@^] E ^ ^ ^ [@^] ^ ^ Y W [@W] W @ % @ [@W] ( E E T [@E] E t % W [@W] ( 5 E E W 4 t t W 4 y y Y E [^E] w E E w E E u w E E w E E w [5E] E E * * ( w ( t ( T Y W ( ( W ( ( e ( 8 8 ( 8 8 [WT] q * * q * * w ^ t [@*] * * * * - [%8] - @ @ @ @ @ @ @ @ Y @ @ u i ! - [!@] ! ! Y T [@t] E W w T [!@] E @ w @ W @ E W w W t @ ( @ @ @ @ @ D @ @ f g ! - [!@] ! ! D S [!s] P O @ o [@S] - [@o] - - [WO] % - - Y [wT] ( t T i Y T t W - - [4t] E w e E T t E W % - - 8 ^ 5 6 ^ * 8 ^ - % - - [1%] % - - %]==],
+	},
+	{
+		id = "la-campanella",
+		cat = "Classics",
+		name = "La Campanella",
+		by = "Liszt",
+		step = 0.17,
+		tokens = [==[d d d z z z d d d z z z d z z d z z d z z l [Jw] y J j [Eh] o G h [jy] p d d [DI] p d s [oP] P p [Eo] u I o [Ip] y d z z l [Jw] y J j [Eh] o G h [jy] p d d [DI] p d s [do] P h J z [dy] I G j z w y o P d h z d z z l [Jw] y J j [Eh] o G h [jy] p d d [DI] p d s [oP] P p [Eo] u I o [Ip] y d z z l [Jw] y J j [Eh] o G h [jy] p d d [DI] p d s [do] P h J z [dy] I G j z w y o P d h [Ip] [iO] [ou] [IY] P [Ei] P s [ei] s d P [PS] [ps] [aO] [oP] d [py] d f [pT] f g d [fS] [Ds] [ad] [PS] g [is] g h [su] h j J [il] j h j [JP] h g h [jp] g f g [ho] f [gp] i I o [hY] [hy] [ht] c Z [az] [lp] [az] [sZ] l I i [gy] [gt] [Eg] Z z [lp] [Jo] [lp] [Pz] J S d [yz] [uz] [Iz] [Iz] [oz] [pZ] z l J [jT] h [Gy] j S d [dz] [fz] [Gz] [Gz] [hz] [jZ] z l J [jS] h [dG] j d z z z [9yz] [9yz] [8lt] [5J] [9J] j [^h] [Gw] h [9j] [dQ] d [$D] [9d] s [5P] [9P] p [(o] [IT] o [9p] y d z z l [5k] [kw] H [7h] [hr] g [8D] [(s] [7d] [8D] [dq] [(s] [9d] h J z [9d] G j z [5h] 9 [Jw] [5j] J [9l] [jw] [5J] l [9z] [Jw] [5j] J [9l] [jw] [5J] [9h] w [6p] P [8s] [6p] ^ 5 [do] ^ 5 [dh] ^ 5 [dJ] ^ 5 [hz] [hz] [hwz] [hyz] [hoz] [hyz] [hwz] [5hz] [59Eo] [Pw] [hy]]==],
+	},
+	{
+		id = "comptine",
+		cat = "Classics",
+		name = "Comptine d'un autre été",
+		by = "Yann Tiersen · Amélie",
+		step = 0.25,
+		tokens = [==[[0u] r [uw] r [0u] r [uw] r [9y] r [wy] r [9y] r [wy] r [9y] r [Qy] r [9y] r [Qy] r [9y] e [Qy] e [9y] e [Qy] e [0u] r [uw] r [0u] r [uw] r [9y] r [wy] r [9y] r [wy] r [9y] r [Qy] r [9y] r [Qy] r [9y] e [Qy] e [9y] e [Qy] e [0u] [or] I [ouw] [ar] s [0au] r [uw] r [9y] [Ir] o [Iwy] [or] p [9oy] r [wy] r [9y] [Ir] u [IQy] [ar] s [9ay] r [Qy] r [9y] [eI] u [IQy] e [9y] e [Qy] e [0u] [or] I [ouw] [ar] s [0au] r [uw] r [9y] [Ir] o [Iwy] [or] p [9oy] r [wy] r [9y] [Ir] u [IQy] [ar] s [9ay] r [Qy] r [9y] [eI] u [IQy] e [9y] e [Qy] e [0fu] r [uw] [ar] [0u] r [uw] r [9dy] r [wy] [ar] [9y] r [wy] r [9Gy] r [Qy] [ar] [9y] r [Qy] r [9Gy] e [Qy] [ep] [9y] e [Qy] e [0ahu] r [uw] [for] [0u] r [uw] r [9ahy] r [wy] [dor] [9y] r [wy] r [9aGy] r [Qy] [dIr] [9y] r [Qy] r [9Gpy] e [Qy] [deI] [9y] e [Qy] e [0au] f [kr] a [fuw] k [ar] f [0ku] a [fr] k [auw] f [rs] f [9ay] d [kr] a [dwy] k [ar] d [9ky] a [dr] k [awy] d [pr] d [9Iy] a [Gr] I [aQy] G [Ir] a [9Gy] I [ar] G [IQy] a [or] a [9py] d [ej] p [dQy] j [ep] d [9jy] p [de] j [pQy] d [eo] d [0au] f [kr] a [fuw] k [ar] f [0ku] a [fr] k [auw] f [rs] f [9ay] d [kr] a [dwy] k [ar] d [9ky] a [dr] k [awy] d [pr] d [9Iy] a [Gr] I [aQy] G [Ir] a [9Gy] I [ar] G [IQy] a [or] a [9py] d [ej] p [dQy] j [ep] d [9jy] p [de] j [pQy] d [eo] d [0u] [hr] G [huw] [kr] l [0ku] r [uw] r [9y] [Gr] h [Gwy] [hr] j [9hy] r [wy] r [9y] [Gr] f [GQy] [kr] l [9ky] r [Qy] r [9y] [eG] f [GQy] e [9y] e [Qy] e [0u] [hr] G [huw] [kr] l [0ku] r [uw] r [9y] [Gr] h [Gwy] [hr] j [9hy] r [wy] r [9y] [Gr] f [GQy] [kr] l [9ky] r [Qy] r [9y] [eG] f [GQy] e [9y] e [Qy] e [0ux] r [uw] [kr] [0u] r [uw] r [9yz] r [wy] [kr] [9y] r [wy] r [9Cy] r [Qy] [kr] [9y] r [Qy] r [9Cy] e [Qy] [ej] [9y] e [Qy] e [0kuv] r [uw] [hrx] [0u] r [uw] r [9kvy] r [wy] [hrz] [9y] r [wy] r [9Cky] r [Qy] [Grz] [9y] r [Qy] r [9Cjy] e [Qy] [eGz] [9y] e [Qy] e [0ku] x [nr] k [uwx] n [kr] x [0nu] k [rx] n [kuw] x [lr] x [9ky] z [nr] k [wyz] n [kr] z [9ny] k [rz] n [kwy] z [jr] z [9Gy] k [Cr] G [kQy] C [Gr] k [9Cy] G [kr] C [GQy] k [hr] k [9jy] z [be] j [Qyz] b [ej] z [9by] j [ez] b [jQy] z [eh] z [0ku] x [nr] k [uwx] n [kr] x [0nu] k [rx] n [kuw] x [lr] x [9ky] z [nr] k [wyz] n [kr] z [9ny] k [rz] n [kwy] z [jr] z [9Gy] k [Cr] G [kQy] C [Gr] k [9Cy] G [kr] C [GQy] k [hr] k [9jy] z [be] j [Qyz] b [ej] z [9by] j [ez] b [jQy] z [eh] [0hkrux]]==],
+	},
+	{
+		id = "river-flows",
+		cat = "Classics",
+		name = "River Flows in You",
+		by = "Yiruma",
+		step = 0.25,
+		tokens = [==[H j H j f j d p S j H j H j f j d p S j H j p H j p f j p d p S d f S a p O p u p a S S d f d S a j H j p H j p f j p d p S d f L k f k j H j p a S u p S d f u S d S a j k j H j p f p j k j H j p f p j k j H j k L z x L k j H a j k j H j p f p j k j H j p f p j k j H j k L z x L k j H a j j k j H j p f p j j k j H j p f p j j k j H j k L z x L k j H a j j k j H j p f p j j k j H j p f p j k j H j L z x L k j H a O u p S j H j p H j p H j p d p S d f S a p O p u p a S u p a S u S d f u d S a O j H j p H j p f j p d p S d f L k f k j H j p a S u p a S u S d f u d S a u O a j k j H j p f p j j k j H j p f p j j k j H j k L z x L k j H a j j k j H j p f p j j k j H j p f p j j k j H j k L z x L k j H a j j k j H j p f p j j k j H j p f p j k j H j L z x L k j H a j j k j H j p f p j j k j H j p f p j j k j H j k L z x L k j H a O u j H j H j f j d S d f S a p O p u p a S u p S d f u S d S a p S j H j H j f j d S d f L k p p p a S u p S d f u p d S a u p e T I j]==],
+	},
+	{
+		id = "howls",
+		cat = "Classics",
+		name = "Merry-Go-Round of Life",
+		by = "Joe Hisaishi · Howl's Moving Castle",
+		step = 0.3,
+		tokens = [==[f g f g f g d f d f d f d f s d s d s d s d a p O u p s f - f d s a s - p s f j - j j h g h - a f h k j h G h j h G f d s d f d p a u p s f - f d s a s - p s f j - j j h g h - a f h k j h G h j h G f d s d f d p a u p s f p f d s a s - p s f j - j j k h g h a f h k j h G g G j h G f D f f d s a S D f f g f d s a s d f o - o g f d s d f - f f G f D f h G f D G a - a h h h G f D a H - H H j k l - G G G h j k - p o I i I p o I u Y u I a d - s a - p O a d f d s - s d s a - p a p O i O i u O s f - f d s a s - p s f j - j j k h g h - s f h k - j h G g G j - h G f D f f - d s a S D f O p O p a O u a O u]==],
+	},
+	{
+		id = "swan-lake",
+		cat = "Classics",
+		name = "Swan Lake (Theme)",
+		by = "Tchaikovsky",
+		step = 0.3,
+		tokens = [==[e t u t e t u t e t u t e t u t f t u t p a s d f t u s f t u s f t u p s p u s p t u t e d s a f t u t p a s d f t u s f t u s f t u p s p u s p t u t e - p - a r s r d r f g h w r g f w g h j q e h g q h j k ( Q j f s a p a r s r d r f g h w r g f w g h j q e h g q h j J 9 q g d 9 g J k ( Q G k W r f f t u t p a s d f t u s f t u s f t u p s p u s p t u t e d s a f t u t p a s d f t u s f t u s f t u p s p u s p t u t e]==],
+	},
+	{
+		id = "ode-to-joy",
+		cat = "Classics",
+		name = "Ode to Joy",
+		by = "Beethoven",
+		step = 0.32,
+		tokens = [==[u - u - i - o - o - i - u - y - t - t - y - u - u - y y - - u - u - i - o - o - i - u - y - t - t - y - u - y - t t - - y - y - u - t - y - u i u - t - y - u i u - y - t - y - w - - u - u - i - o 0 o - i - u - y - t - t - y - u - y - t t]==],
+	},
+	{
+		id = "hungarian-5",
+		cat = "Classics",
+		name = "Hungarian Dance No. 5",
+		by = "Brahms",
+		step = 0.22,
+		tokens = [==[u - 0 - 6 - p - s - 0 - 6 - p - O - q - 6 - p a p - 0 - 6 - 0 - i - q - 6 - o p u - 0 - 6 - 0 - y t t r r - 0 u e - 0 - 6 - 0 - u - 0 - 6 - p s f - 0 - 6 - s - a - q - 6 - s d s - 0 - 6 - 0 - i o p i u i o u y u i y t y u t y t t r r - u e - - p - - f - w - f - w - g - w - * - f - 9 - d - 9 - S d f d S f d - e - d - q - d - q - f - q - 7 - d - 8 - s - 8 - a s d s a d s - w - a - 0 - a - 0 - d - s - % - a - 6 - p - 6 - O p a p O a p - - u - - - - u I - - O - - p - p - - O p a p O a p - - - - p]==],
+	},
+	{
+		id = "beethoven-5",
+		cat = "Classics",
+		name = "Symphony No. 5 (1st Mvt)",
+		by = "Beethoven",
+		step = 0.28,
+		tokens = [==[[0u] [0u] [0u] [8t] - - - [9y] [9y] [9y] [7r] - - - u u u [6t] i i i u s s s [6p] q q q 0 u u u [%r] i i i u s s s [%a] q q q 0 f f d [6s] 8 8 9 [%a] f f d [6s] - - [qp] - - [0f] - - g g g - [id] a a a [rO] i i i [qy] r r r [0t] i i i [qy] r r r [7W] q q q [49] 7 7 7 [38] 0 0 e [6e] 7 7 7 [7W] W W r [6r] 8 8 8 [8e] e e t [6t] r r y [0y] T T u [qu] y y i [*i] u u o [9o] i i p [7p] O O a [6p] - - 5 o o o [8t] - - [$y] - - [5w] - - [8w] - t - [9r] - t - [7y] - e - [8e] - w - [8o] w [0s] w [9a] w [qs] w [7d] w [qp] w [8p] w [0o] w [8o] 0 [0p] 0 [*P] 0 [0p] 0 [*o] w [wp] w [9o] q [qi] q [9P] q [qs] q [0d] w [ws] w [0P] w [ws] w [qP] e [ep] e [es] e [ed] e [QD] e [ed] e [es] e [ed] e [wD] t [td] t [ts] t [td] t [WD] t [td] t [ts] t [td] t [eD] t [td] t [tD] t [tG] t [rh] - - h j h g [tg] f d s [ys] a p a [0d] s o u [qa] p i y [5p] o u t 9 I o I [8o] I o I [9o] p o i [3i] u y t [4t] r e r [5y] t w 0 [5r] e q 9 [8e] w 0 8 - w [0w] w [6t] - - - y [9y] y [%r] - - - u u u [6t] i i i u s s s [6p] q q q 0 u u u [%r] i i i u d d d [%a] q q q 0 f [0f] f [ef] - - - O [0O] O [ep] - - W W [3W] - [6e] - - - [30] [30] [30] [6e]]==],
+	},
+	{
+		id = "toccata-fugue",
+		cat = "Classics",
+		name = "Toccata and Fugue in D Minor",
+		by = "Bach",
+		step = 0.2,
+		tokens = [==[[uf] [yd] [uf] - - - [yd] [ts] [ra] [ep] [WO] - [ep] - - - [0u] [9y] [0u] - - [7r] [8t] [%W] [6e] - - - - [30] [19] [30] - - - [29] [18] [7t] [6e] [%w] - [6e] - - - - u y u t u r u e u W u e u r u t u 0 u Q u W u e u W u e u r u t p [To] p [yi] p [eu] p [qy] p [0T] p [wy] p [wu] p [ei] p [*e] p [9r] p [0T] p [qy] p [0T] p [qy] p [*u] p [9i] y [9p] y [ey] y [ep] y [wP] E [wy] E [wP] E [wy] E [wo] t [wu] t [wo] t [wu] t [qp] e [qt] e [qp] e [qt] e [qi] r [qy] r [qi] r [qy] r [0O] W [0r] W [0O] W [0r] W [8u] e [8t] e [8u] e [8t] e [7y] q [7W] q [7y] q [7W] q [6t] 0 [6e] 0 [6t] 0 [6e] 0 [7r] 9 [7q] 9 [7r] 9 [7q] 9 8 f [7d] f [6s] f [9a] f [8p] f [7O] f [8p] f [%a] f [6s] f [%u] f [6I] f [7O] f [8p] f [7O] f [8p] f [%a] f [6s] f a f [6p] f o f [9i] f o f p d i d [5a] d p d [7o] d i d [8u] d i d o s u s [4p] s o s [6i] s u s [7y] s u s i a y a [3O] a i a [%u] a y a [6t] a y a u p [8t] p [qr] a [qr] a [0t] p [0t] p [9i] O i O u p [0t] p [qr] a [qr] a [0t] p [0t] p [(r] p O p I p O I [0O] u y u r y t r t p O p s p O I [0O] u y u a y t r t p r 0 [9O] 0 [*o] e [Wu] e [9i] t [Ey] e [Wu] r 0 W [6u] E e w [Qr] e 9 Q [5r] e w q [0T] w [*u] 0 [6T] w [qP] 0 [2u] - [4y] - [ty] - [1t] - [3r] - r - [4e] - [2q] - [ee]]==],
+	},
+	{
+		id = "winter-vivaldi",
+		cat = "Classics",
+		name = "Winter (The Four Seasons)",
+		by = "Vivaldi",
+		step = 0.16,
+		tokens = [==[i i i i i i i i [ioP] [ioP] [ioP] [ioP] [ioP] [ioP] [ioP] [ioP] [ioPS] [ioPS] [ioPS] [ioPS] [ioPS] [ioPS] [ioPS] [ioPS] [JioPS] l J [JioPS] l J [JioPS] l J [JioPS] l J [JioPS] l J [JioPS] l J [JioPS] l J [JioPS] l J [JuoPS] l J [JuoPS] l J [JuoPS] l J [JuoPS] l J [JuoPS] l J [JuoPS] l J [JuoPS] l J [JuoPS] l J [HiOs] J H [HiOs] J H [HiOs] J H [HiOs] J H [HiOs] J H [HiOs] J H [HiOs] J H [HiOs] J H [SioP] D S [SioP] D S [SioP] D S [SioP] D S [SioP] D S [SioP] D S [SioP] D S [SioP] D S [Dips] g D [Dips] g D [Dips] g D [Dips] g D [Dips] g D [Dips] g D [Dips] g D [Dips] g D [dioa] D d [dioa] D d [dioa] D d [dioa] D d [dioa] D d [dioa] D d [dioa] D d [dioa] D d [DIps] g D [DIps] g D [DIps] g D [DIps] g D [DIps] g D [DIps] g D [DIps] g D [DIps] g D [dos] D d [dos] D d [dos] D d [dos] D d [adwo] [sD] [ad] [adwo] [sD] [ad] [adwo] [sD] [ad] [adwo] [sD] [ad] [s18] l D h s D o s t l D h s D o s t l J H h g D d s l J H h g D d s o s D s o s D s o s D s o s D [t8wY] y t y t y [t8wY] y t y t y [t8wY] y t y t y [t8wY] y t y t y [Yo8wt] [Yo8wt] [Yo8wt] [Yo8wt] [D18] Z h l D h s D o Z h l D h s D o Z z l k j h g D Z z l k j h g D s D h D s D h D s D h D s D h [Y8wt] i Y i Y i [Y8wt] i Y i Y i [Y8wt] i Y i Y i [Y8wt] i Y i Y i [Yo8wt] [Yo8wt] [Yo8wt] [Yo8wt] [h18] v l Z h l D h s v l Z h l D h s v c Z z l k j h v c Z z l k j h D h l h D h l h D h l h D h l s d s d s d s d s d s s [Ss] D S [Ss] D S [Ss] D S [Ss] D S [fPs] g f [fPs] g f [fPs] g f [fPs] g f [OsHqi] i [iOqt] i [iOqt] i [iOqt] i [iPqT] i [iPqT] i [iPqT] i [iPqT] i [ips(t] i [ips(t] i [ips(t] i [ips(t] i [iPS*E] i [iPS*E] i [iPS*E] i [iPS*E] i [iaS*W] i [iaS*W] i [iaS*W] i [iaS*W] i [uoPs18] [sfh] o [sfh] o [sfh] o [sfh] [osfh] [osfh] [osfh] [gH4] [Osq] [gH4] [Osq] [gH4] [Osq] [gH4] [Osq] [iPSg^] [PSg] i [PSg] i [PSg] i [PSg] [iPSg] [iPSg] [iPSg] [Dh@] [oP(] [Dh@] [oP(] [Dh@] [oP(] [Dh@] [oP(] [YosD%] [osD] Y [osD] Y [osD] Y [osD] [YosD] [YosD] [YosD] [Sg!] [iO*] [Sg!] [iO*] [Sg!] [iO*] [Sg!] [iO*] [TiPS5] [iPS] T [iPS] T [iPS] T [iPS] [TiPS] [TiPS] [TiPS] [sf1] [uo8] [sf1] [uo8] [sf1] [uo8] [sf1] [uo8] [g4] f [gW] h [g4] h [fW] g [h3] g [hw] H [h3] H [gw] h [H4] h [HW] J [H4] J [hW] H [J5] H [JE] l [J5] l [HE] J [lW] Y W l [LY] Z [cW] l [LY] Z [cW] l [LY] Z [cW] Z [LY] l [cW] Z [LY] l [cW] Z [LY] l [cW] Z [LY] l [gW] h [HY] J [lW] L [ZY] c [gW] h [HY] J [lW] L [ZY] c [LE] i E J [li] L [Zw] J [lY] L [Zw] J [lY] L [Zw] L [lY] J [Zw] L [lY] J [Zw] L [lY] J [Zw] L [lY] J [Dw] g [hY] H [Jw] l [LY] Z [Dw] g [hY] H [Jw] l [LY] Z [lW] Y W H [JY] l [Lq] H [JT] l [Lq] H [JT] l [Lq] l [JT] H [Lq] l [JT] H [Lq] l [JT] H [Lq] l [JT] H [h0] J [HT] h [l(] J [Ht] h [g9] H [ht] g [J*] H [hE] g [f8t] s P s [ot] s P s [ft] h g h [Jt] h g h [ft] s P s [ot] s P s [ft] h g h [Jt] h g h [ft] J H J [ft] h g h [Pt] S s S [ut] o i o [uP1] [t8] [uP1] [t8] [uP1] [t8] [uP1] [t8] [uP1] [t8] [uP1] [t8] [uP1] [t8] [uP1] [t8] [tiO4q] s P s O s P s g s P s O s P s [Djq] [si] [Djq] [si] [Djq] [si] [Djq] [si] [Djq] [si] [Djq] [si] [Djq] [si] [Djq] [si] [PdJ^E] d s d g d s d P d s d g d s d [gkw] [do] [gkw] [do] [gkw] [do] [gkw] [do] [gkw] [do] [gkw] [do] [gkw] [do] [gkw] [do] [Dl8t] s D d D h D d D l D d D h D d s [Od^] [iE] [Od^] [iE] [Od^] [iE] [Od^] [iE] [Od^] [iE] [Od^] [iE] [Od^] [iE] [Od^] [YoD@(] o i o D o i o D o i o D o i o [sD%] [iW] [sD%] [iW] [sD%] [iW] [sD%] [iW] [sD%] [iW] [sD%] [iW] [sD%] [iW] [sD%] [iW] [Od^] [iE] [Od^] [iE] [Od^] [iE] [Od^] [iE] [Od^] [iE] [Od^] [iE] [Od^] [iE] [Od^] [iE] [YoD@(] [(Y] [(Y] [(Y] [i(Y] [i(Y] [i(Y] [i(Y] [iO(Y] [iO(Y] [iO(Y] [iO(Y] [iOP(Y] s P [iOP(Y] s P [iOP(Y] s P [iOP(Y] s P [iOP9y] s P [iOP9y] s P [iOP9y] s P [iOP9y] s P [oP(Y] s P [oP(Y] s P [oP(Y] s P [oP(Y] s P [oPS(Y] S [oPS(Y] S [oPS(Y] S [oPS(Y] S [sWYO] S s [sWYO] S s [sWYO] S s [sWYO] S s [psDqi] D [psDqi] D [psDqi] D [psDqi] D [dEiP] D d [dEiP] D d [dEiP] D d [dEiP] D d [dgH^qE] H [dgH^qE] H [dgH^qE] H [dgH^qE] H [h(EY] Z Z J J h h D [DwY] h [J(] L [l%] c c l l j j g [gei] j [lq] Z [z^] v v z z k k h [hro] k [zw] c [lZ8] h [lZ] h [lZs] h [lZ] h [lZs] h [lZ] h [lZs] h [lZ] h [lzi] g [lz] g [lzi] g [lz] g [lzi] g [lz] g [lzi] g [lz] g [Jzo] h [Jz] h [Jzo] h [Jz] h [Jzo] h [Jz] h [Jzo] h [Jz] h [Jvo] h [Jv] h [Jvo] h [Jv] h [Jvo] h [Jv] h [Jvo] h [Jv] h [Hvt] h [Hv] h [Hvt] h [Hv] h [Hvt] h [Hv] h [Hvt] h [Hv] h [Hcy] g [Hc] g [Hcy] g [Hc] g [Hcy] g [Hc] g [Hcy] g [Hc] g [hcY] g [hc] g [hcY] g [hc] g [hcY] g [hc] g [hcY] g [hc] g [lZY] h [lZ] h [lZY] h [lZ] h [lZY] h [lZ] h [lZY] h [lZ] h [lLi] S [lL] S [lLi] S [lL] S [JLo] S [JL] S [JLo] S [JL] S [JlO] s [Jl] s [JlO] s [Jl] s [HlO] s [Hl] s [HlO] s [Hl] s [HJy] P [HJ] P [HJy] P [HJ] P [hJY] P [hJ] P [hJY] P [hJ] P [hHi] O [hH] O [hHi] O [hH] O [gHi] O [gH] O [gHi] O [gH] O]==],
+	},
+	{
+		id = "bad-apple",
+		cat = "TikTok",
+		name = "Bad Apple!!",
+		by = "Alstroemeria Records · Touhou",
+		step = 0.2,
+		tokens = [==[6 - 6 - 6 - 6 - 6 - 6 - 6 - 6 - 6 0 9 0 8 0 7 0 6 0 9 0 8 0 7 0 6 [0b] 9 [0b] 8 [0b] 7 [0b] 6 [0b] 9 [0b] 8 [0b] 7 [0b] [6x] j [0k] l [9x] j [0k] l [8x] j [0k] l [7v] b [0x] j [6x] j [0k] l [9x] j [0k] l [8x] j [0v] b [7x] z [0l] k [4g] j [8g] l [7k] l [8k] l [6g] j [8g] l [5k] l [8k] l [4H] j [8k] f [7H] j [8k] f [6H] j [8k] f [5z] l [8k] j [6x] j [0k] l [9x] j [0k] l [8x] j [0k] l [7v] b [0x] j [6x] j [0k] l [9x] j [0k] l [8x] j [0v] b [7x] z [0l] k [4g] j [8g] l [7k] l [8k] l [6g] j [8g] l [5k] l [8k] l [4H] j [8k] f [7H] j [8k] f [6H] j [8k] f [5z] l [8k] j [6j] [0k] [6l] [0z] [6x] 0 [6j] [0v] [6x] 0 [6j] 0 [6x] [0z] [6l] [0k] [4j] [8k] [4l] [8z] [4x] 8 [4z] [8l] [5k] [9j] [5k] [9l] [%k] [9j] [%H] [9k] [6j] [0k] [6l] [0z] [6x] 0 [6z] [0v] [6b] 0 [6b] 0 [6n] 0 [5m] 9 [4b] [8n] [4m] [8u] [4o] 8 [4u] [8m] [5n] 9 [5n] 9 [%m] 9 [%u] 9 [4j] - - j k l - [5k] - f - k - [6k] - l j 6 - h - [6h] - [6j] f 6 - [6k] 6 [4j] 8 4 8 [4j] [8k] [4l] [8z] [5k] 9 5 [9l] 5 9 [5z] 9 [6j] 0 6 [0x] [6x] 0 6 0 6 0 6 0 [6z] [0x] [6v] 0 [4b] 8 4 8 [4b] [8n] [4m] 8 [5n] 9 5 [9x] 5 9 [5n] 9 [6n] 0 [6m] [0b] 6 0 [6v] 0 [6v] 0 [6b] [0x] 6 0 [6n] 0 [4b] 8 4 8 [4b] [8n] [4m] [8u] [5n] 9 5 [9m] 5 9 [5u] 9 [%V] 9 % [9x] % 9 [%o] 9 [%u] % [%m] % [%n] % [%m] % [6L] [0H] 6 [0L] 6 [0f] [7H] [Qk] [*L] [WH] [*f] [WL] * [WL] [7Z] [Qx] [6L] [0H] 6 [0L] 6 [0H] [7L] [QC] [*x] W * W [*Z] [WL] [*H] [Wf] [6L] [0H] 6 [0L] 6 [0f] [7H] [Qk] [*L] [WH] [*f] [WL] * [WL] [7Z] [Qx] [6L] [0H] 6 [0L] 6 [0H] [7L] [QZ] [*x] W * W [*Z] W [*x] W [6y] [0V] 6 [0y] 6 [0x] [7V] [Qn] [*y] [WV] [*x] [Wy] * [Wy] [7i] [Qo] [6y] [0V] 6 [0y] 6 [0V] [7y] [Qa] [*o] W * W [*i] [Wy] [*V] [Wx] [6y] [0V] 6 [0y] 6 [0x] [7V] [Qn] [*y] [WV] [*x] [Wy] * [Wy] [7i] [Qo] [6y] [0V] 6 [0y] 6 [0V] [7y] [Qi] [*o] W * W * - *]==],
+	},
+	{
+		id = "blue",
+		cat = "TikTok",
+		name = "blue",
+		by = "yung kai",
+		step = 0.25,
+		tokens = [==[t r w t r w t r w t y u [4o] p s g f d 5 a s d s [1o] u i o [6a] s [4o] p s g f a 5 h g f [1s] s s d d d [6f] f f a a a 4 t p o [5p] o u i [1o] i u t [6t] 4 p o o t [5u] y t y [1o] i u i [6u] y t [4u] o u y t [5u] o u u o [1p] o u y [6t] t y [4u] o u p o [5y] u y u [8t] [6t] t [4h] s s p p a s [5d] o o f d [1of] d d s [6p] p a s [4h] s s p a s [5d] o o f d [1f] d [Oad] s [6p] o u o [4p] o i [5u] y t [1tu] o [Wry] u [6et] p o [4t] p [5o] i u [8t] r w [8t] r w [6t] r w [6t] y [6u] [4o] p s g f d 5 a s d s [1o] u i o [6a] s [4o] p s g f a 5 h g f [1s] s s d d d [6f] f f a a a [4o] p s g f d 5 a s d s [1o] u i o [6a] s [4f] h f s p [5a] o a s d [1s] [6a] s s [qa] p [qp] o [wp] [wy] u 8 8 [6et] [6y] u [4tp] o [4o] u [5p] o u [5y] t [8p] o u [8y] t [6et] 6 a [qs] a [qp] o [7u] o 7 u [8p] o u [8y] u o [6u] [6t] y u [4p] o [4o] u [5o] u [5o] u y [8t] 8 6 6 [qh] s s p [ep] a s [wd] [ro] f d [tf] d [td] s [ep] p a s [qh] s s [ep] a s [wd] [ro] f d [tf] d [Wd] s [ep] o u o [qp] o i [wu] y t [wu] o [W0y] u [et] p o [qt] p [wo] i u [8t] r w [8t] r [8w] [6t] r w [6t] y u [4o] p s [4g] f d 5 a [5s] d s [8o] [8u] i o [6a] [6s] [4o] p s [4g] f a 5 [5h] g f [8s] s s [8d] d d [6f] f f [6a] a a [4o] p s [4g] f d 5 a [5s] d s [8o] [8u] i o [6a] [6s] [4f] h f [4s] p [5a] o [5a] s d [8s] [8s] [6a] [6s] [ih] j l c x z o k l z l [sh] f g h [psk] l [ix] v x l j [ok] h k l z [sl]]==],
+	},
+	{
+		id = "apt",
+		cat = "TikTok",
+		name = "APT.",
+		by = "ROSÉ & Bruno Mars",
+		step = 0.22,
+		tokens = [==[[6e] - w e 6 w t - [6e] - w e 6 w t - [6e] - w e 6 w t - [6w] - w [6e] w e - [6e] - w e 6 w t - [6e] - w e 6 w t - [6e] - w e 6 w t - [6w] - w [6e] w e - [6t] t e - [6t] t e - [6t] t e t 6 - w - [6e] t t t [6t] t t t [6t] - w [6e] w e - [6t] - e - [6t] - e - [6t] t e t 6 - w - [6e] t t t [6t] t t e [6e] - e r 6 t e w [4i] - i i 4 u u u [5r] - r - [5t] - y - [6u] - u u 6 y y y [8y] - t - [8u] - [4i] - i i 4 u u u [5r] - r - [5t] - y - [6y] u u u [6u] y t - o - t - r - t - [6e] - w e 6 w t - [6e] - w e 6 w t - [6e] - w e 6 w t - [6w] - w [6e] w e - [6e] - w e 6 w t - [6e] - w e 6 w t - [6e] - w e 6 w t - [6o] - o [6p] o p e [6t] t e e [6t] t e e [6t] t e t 6 - u - [6t] t t t [6t] t t t [6t] - o [6p] o p - [6t] - t - [6t] - t - [6t] t e u 6 y r - [6t] - t t [6t] t t r [6t] - p a - [8s] 6 5 [4g] - g g 4 f f f [5a] - a - [5s] - d - [6f] - f f 6 d d d [8d] - s - [8f] - [4g] - g g 4 f f f [5a] - a - [5s] - d - [6g] h h h [6h] g f - l - f - d - f - [4p] - o p 4 o p - [5a] - p a 5 p a - [6s] - a s 6 a s - [8o] - o [8p] o p - [4p] - o p 4 o p - [5a] - p a 5 p a - [6s] - a s 6 a s - [8a] - a [8s] a s - [30] 3 3 3 3 3 3 3 [3u] 3 3 3 3 3 3 3 [3u] [3u] [3u] [3u] [3u] [3u] [3u] [3u] [30u] [30u] [30u] [30u] [30u] - [5o] - [6j] h j - 6 - j h [5j] h - h [5h] h - h 8 - 8 - [S6f] - 6 - [6j] - j - [6j] j - j [5h] - h [5h] h - h [8sf] - 8 - [6u] u o p [6*] u o p [6j] h j - 6 - j h [5j] h - h [5h] h - h [8sf] - 8 - [S6f] - 6 - [6j] - j - [6j] j - j [5h] - h [5h] h - [2G] - G 2 - G - 2 G - [2G] - u - [4g] - g g - f f f [5a] - a - s - d - [6f] - f f - d d d [1d] - s - [8f] 5 3 1 [4j] - j j 4 h h h [5d] - d - [5f] - g - [6d] f f f [6f] d s - [8l] - [tf] - [rd] - [tf] - [4p] - o p 4 o p - [5a] - p a 5 p a - [6s] - a s 6 s l - [8v] - l - [8k] - l - [4p] - o p 4 o p - [5a] - p a 5 p a - [6s] - a s 6 s l - [8h] - s - [8a] - s - [4p] - o p 4 o p - [5a] - p a 5 p a - [6s] - a s 6 a l - [8h] - s - [8a] - s - [4p] - o p 4 o p - [5a] - p a 5 p a - [6s] - a s 6 a s - [8o] - o [8p] [1o] [1p]]==],
+	},
+	{
+		id = "die-with-a-smile",
+		cat = "TikTok",
+		name = "Die With A Smile",
+		by = "Lady Gaga & Bruno Mars",
+		step = 0.25,
+		tokens = [==[[8oa] r u o u r [8oa] r u [of] u r [qip] t u p u t [qip] t u p u t [8oah] d [rf] u o u r [8oah] [rf] [uf] [pj] [uak] r j [qpsf] t u p u t d [qpsh] f [tf] u [ph] f [uf] t d [8oaf] g [rf] u o u r d [8oah] [rf] f u [pj] [uak] [rpj] [qpsf] t u p u t d [qpsh] [tf] u d [ph] [uf] [tf] d [4psf] g [0f] e [4ps] 0 e d [4psf] d [0f] [ef] [4psf] [4d] [6s] [8oah] w r [8uaf] w r [8uaf] [wd] f r [8uaf] [8d] [9s] [3adk] 0 w [3oadh] 0 w h [3adk] j [0k] j [wk] j [3adk] [3k] [5k] j [6dfl] 6 k [6dfj] 6 [6df] 6 k [6df] [6k] j [S6fl] k j e [pj] [pj] [29sgl] 6 [9pj] [29sgl] [30] [4qpj] [5wak] [9ak] [ak] [wsl] [rdhz] w [4qoh] [30adk] 0 a w [rd] [wfx] [0ak] [6epj] 0 u [6o] p [6e] [7pj] [18pj] [29sgl] [6pj] [9pj] [29sgl] [30sj] [4q] h [5wak] [9ak] [wsl] [rdhz] w [4qoh] [30adk] 0 a w [rd] [wfx] [0ak] [6epj] 0 u [6o] p [6e] [7pj] [18pj] h [29pdj] 6 [9pg] [29] [30pg] [4qd] s [5wa] 9 i w [ry] w [29oh] [18dhz] 9 [os] 8 [7oa] [8dz] [9fx] [6sl] j 6 u [8o] p [5u] [5sl] [7sl] [29sgl] 6 [9pj] [29ig] [30] [4quf] [5wyd] d d s f s [8oa] r u o u r [8oa] r u [of] u r [qip] t u p u t [qip] t [uh] j [pl] k [uj] h [tj] [8oah] d [rf] u o u r [8oah] [rf] [uf] [pj] [uak] r j [qpsf] t u p u t [qpsh] f [tf] f [uf] f [ph] [uf] f t d [8oaf] [rh] u [pj] u r j [8kz] [jl] [rkz] [jl] [ukz] [okz] [jl] [ulx] r [jl] [qjl] [kz] t u l [ogc] [ufx] t l [qgc] [gc] [tfx] u [ogzc] [uflx] [tsjl] [4dgz] 0 l [ej] [4ps] 0 e d [4fh] [dg] [0fh] [efh] [4fh] [4dg] [6sf] [8ahk] w r [8ofh] w r [8fh] [wdg] [fh] r [8fh] [8dg] [9sf] [3dkz] 0 w [3ahk] 0 w h [3dkz] [jl] [0dkz] [jl] [wdkz] [jl] [3dkz] [3dkz] [5dkz] [jl] [6flx] 6 [kz] [6fjl] 6 [6f] 6 [kz] [6f] [6kz] [jl] [6flx] [kz] [jL] e [pj] [pj] [29flx] 6 [9sl] [29flx] [30] [4qsl] [5wadk] [9ak] [ak] [wsfl] [rdgz] w [4qoh] [30adk] 0 a w [rd] [wfx] [0ak] [6epj] 0 u [6o] p [6e] [7pjl] [18pjl] [29flx] [6sjl] [9sjl] [29flx] [30sjl] [4q] h [5wak] [9ak] [wsl] [rdhz] w [4qoh] [30adk] 0 a w [rd] [wfx] [0ak] [6epj] 0 u [6o] p [6e] [7pjl] [18pjl] [hk] [29sjl] 6 [9pgj] [29] [30gc] [4qdz] [sl] [5wak] 9 i w [ry] w [4qoh] [18dhz] 9 [os] 8 [7oa] [8dz] [9fx] [6sl] j 6 u [8i] o [5u] [5sl] [7sl] [29sgl] 6 [9pj] [29ig] [30] [4quf] [5wyd] d d s f s [8tyia] [yi] t [yi] t [8tyi] [yi] t [yi] t [wrio] [io] r [io] r [wro] i r w u [0ruoa] [uoa] r [uoa] r [0ruoa] [uoa] r [wuoa] [6eup] [up] e [up] e [6eups] [up] e u [ed] [8tyid] [yis] t [yi] t [8tyi] [yi] t [yi] t [wrio] [io] r [io] r [wriof] [iod] r [io] [rs] [0ruoa] [uoa] r [uoa] r [0ruoa] [uoa] r [wuoa] [6eup] [upf] e [ipg] e [6osh] [29upf] [upf] 6 [9upf] [qupf] [30ig] [4qoh] [5wuof] [uof] 7 [0uof] [ruof] [5wig] [4qoh] [30adk] [adk] 7 [0adk] [radk] [wadk] [0adk] [6epsj] [0psj] w [epsj] [6psj] [7psj] [18psj] [29upf] [upf] 6 [9upf] [qupf] [30ig] [4qoh] [5wuof] [uof] 7 [0uof] [ruof] [5wig] [4qoh] [30dkz] [dkz] 7 [0dkz] [rdkz] [wdkz] [0fkx] [6esjl] [0sjl] w [esjl] [6sjl] [pj] [pj] [9qetsgl] [pj] [9qetsgl] [pj] [9wryak] [ak] [ak] [sl] [9wrydhz] [oh] [0wryadk] [0wry] [fx] [ak] [0etupj] [0etu] [pj] [pj] [9qetsgl] [pj] [pj] [9qetsgl] [pj] h [9wryak] [ak] [sl] [9wrydhz] [oh] [0wryadk] [0wry] [fx] [ak] [0etupj] [0etu] [pj] [pj] h [29pdj] [29] [29pg] [29] [agk] [ak] [sl] [5wak] [sl] [5wak] [5w] [5hv] [oh] [18dhz] 9 [os] 8 [7oa] [8fx] [9dz] [6fx] l 6 u [8i] o [5u] [5sl] [7sl] [29sgl] 6 [9pj] [29ig] [30] [4quf] [30ak] [7ak] [ak] [0sl] [%dz] 6 [7sl] [6fx] 6 8 [0sl] [7dz] [18fx] [29dz] [9pj] Q e [Qsl] [9sl] [29sgl] 6 [9pj] [29ig] [30] [4quf] [5wyd] d d s f s [8oa] r u o u r [8oa] r u [of] u r [qip] t u p u t [qid] [td] d [us] [pf] u t h [8raf]]==],
+	},
+	{
+		id = "birds-of-a-feather",
+		cat = "TikTok",
+		name = "Birds of a Feather",
+		by = "Billie Eilish",
+		step = 0.21,
+		tokens = [==[9 - e - 9 * - e - * 9 - e - 9 [*G] f e d [*a] [269G] - e - 9 * - e - * 9 - e - 9 [*G] f e d [*a] [$79G] - e - 9 * - e - * 9 - e - 9 [*G] f e d [*a] [379f] - e - [9f] * f e - [*f] 9 a [ep] - 9 [*G] f e d [*a] [069f] - e - [9f] * f e - [*f] 9 a [ep] - [9p] [*G] f e d a [*a] [269G] f e - 9 * - e - [*d] 9 - e - 9 f [*G] f e d a [*a] [$79G] f e - 9 * - e - [*d] [9a] - e - 9 f [*G] f e d a [*a] [379f] - e - [9f] * f e - [*f] 9 a [ep] - 9 [*G] f e d [*a] [069f] - e a [9f] * G e - [*h] 9 G e - 9 * - e - * [269] G e G [9G] [*G] G e - [*G] 9 G e G [9G] [*h] G e G [*G] [$79] h e G [9f] [*G] G e - [*G] 9 G e G [9G] [*h] G e G [*G] [379] G e f [9G] [*G] G e - [*G] 9 G e G [9G] [*h] G e G [*G] [069] G e - [9f] [*h] - e G [*G] 9 G e - [9f] [*h] - e G * [269] d [de] h j 9 [*j] k G e f * [9d] - e f G 9 [*d] - e a * p [$79p] - e h j 9 [*j] k G e f * [9d] - e f G 9 [*d] a e a [*d] f [379d] f d [ae] h j 9 [*j] k e f * d [9d] - e f G 9 [*d] - [ae] a [*d] f [069d] f e - 9 * - e - [*d] [9k] j e k [9j] [*k] j e j * j [269] h [eG] G 9 * - e - * 9 - e k [9j] [*k] j e j [*j] [$79] h e - [9G] h * G e - * 9 - e k [9j] [*k] j e j f [*f] G [379] f [de] - [9f] G * - e - * f 9 - e G [9f] [*G] f e G [*G] h [069] - e - [9G] h G [*G] f f [de] f G [*d] f [9f] - e - 9 [*G] f f e d [*a] [269G] f e - 9 * - e - [*d] 9 - e - 9 [*G] f f e d [*a] [$79G] f e - 9 * - e - [*S] 9 - e - 9 [*G] f f e d [*a] [379f] - e - [9f] * f e - [*f] 9 a e - 9 [*G] f e d [*a] [069f] - e f [9f] * f e - [*f] 9 a [ep] - [9p] [*G] f e d [*a] [269G] f e - 9 * - e - [*d] 9 f G e - 9 [*G] f e d [*a] [$79G] f [eG] f G 9 * - e - [*f] G [9f] d a [ep] p 9 [*G] f f e d [*a] [379f] - e f [9f] * f e - [*f] 9 a [ep] - 9 [*G] f e d a [*a] [069f] - e a [9f] * f e - [*h] 9 G e - 9 * - e - * [269] d [de] j 9 [*j] k [ef] f * d [9d] - e f G 9 [*d] - e a [*p] [$79p] - e h j 9 [*j] k [ef] f [*d] [9d] - e G [9f] [*d] - [ae] a [*d] f [379] - e h j 9 [*j] k e f [*d] [9d] - e f G 9 [*d] a e a [*d] f [069d] f e - 9 * - e - * 9 G e h [9G] [*h] G e G [*h] [269j] - e - 9 * - e - * 9 - e j [9j] [*j] j e z * L [$79] - [ek] - 9 G * - e - * 9 - e G [9j] [*k] j e G [*G] j [379] h e - 9 * - e - * 9 - e h [9G] [*h] G e h j * j [069] - e - [9j] k * - e - [*k] L 9 - e - 9 * - e - [*z] [269] - e h j 9 [*j] k [ef] f * d [9d] - e f G 9 [*G] f f e d [*a] [$79G] - e - [9j] [*j] k [ef] f [*d] [9d] - e G [9f] [*G] f f e d [*a] [379f] - e - [9j] [*j] k [ef] f [*d] [9d] - e f G 9 [*G] f f e [dS] [*d] d [069S] - e - 9 * - e d [*f] [9f] - e - 9 * - e G * [269] - e - 9 * - e - * 9 - e - 9 [*G] f f e d [*a] [$79G] - e - 9 * - e - * 9 - e - 9 [*G] f f e d [*a] [379f] - e - 9 * - e - * 9 - e - 9 [*G] f f e d [*p] [069G] - e - 9 * - e - [*h] G [9f] - e - 9 * - e - *]==],
+	},
+	{
+		id = "golden-hour",
+		cat = "TikTok",
+		name = "Golden Hour",
+		by = "JVKE",
+		step = 0.25,
+		tokens = [==[[dq] g h j h f [dq] g h j h f [dq] g h j h f [dq] g h j h f [s0] f h j h f [s0] f h j h f [s0] f h j h f [s(] f h j h f [s9] d g h g d [s9] d g h g d [s9] d g h g d [s9] d g h g d [a8] s d f d s [a8] s d f d s [a8] s d f d s [a8] s d f d s [uq] u u u u y q [uq] u u u u [uq] u u u [u0] u u u u y 0 [u0] u u u [u(] u u u u [y9] t u y u y 9 [u9] y u y u y 9 t [u8] u u u u [u8] u u u u [u8] u u y t 8 u o [p4] u p a s 4 - u p a [a0] p o [oy] u [a0] p o [a(] p o [o9] i t 9 t [oe] i u [u0] 0 0 [p0] 0 0 [s0] 0 0 d [f4] 0 t q [p4] [a0] [hu] [gy] [f8] r u d t p s [a8] [ay] [s2] [d3] [f4] 0 t q [p4] [a0] [hu] [gy] [f8] r u t p s [a8] y [P2] [P3] [uq] u u u u y q [uq] u u u u [uq] u u u [u0] u u u u y 0 [u0] u u u [u(] u u u u [y9] t u y u y 9 [u9] y u y u y 9 t u 8 u u u y y u 8 u u u y y u 8 u u y t t u o p 4 u p a s 4 u p a a 0 p o o y u a 0 p o a ( p o o 9 i t 9 t [oe] i u u 8 r [u8] u u y t r u o [p4] u p a s 4 - u p a [a0] p o [oy] - u [a0] p o [a(] p o [o9] i 9 t [oe] i u [u0] 0 0 [p0] 0 0 [s0] 0 0 d [f4] 0 t q [p4] [a0] [hu] [gy] [f8] r u d t p s [a8] [ay] [s2] [d3] [f4] 0 t q [p4] [a0] [hu] [gy] [f8] r u t p s [a8] y [P2] [P3] [ft] w w w w p w a w [ht] w g w [fr] r r [ar] s d f d s a s d f d s a [s1] d f - d f h j h f [du] f h j h f [dy] f h j h f [pt] a h W g f 1 a s d f d s a s d f d s [ay] s d [fu] d s [ai] s d [fu] d s a s d f d s P s d f d s P s d f d s [ft] s p - [fr] a o - [dE] P p i [de] P p [sw] o s f y G e y p s d p G d j]==],
+	},
+	{
+		id = "megalovania",
+		cat = "TikTok",
+		name = "Megalovania",
+		by = "Toby Fox · Undertale",
+		step = 0.25,
+		tokens = [==[t t d p O o i y i o r r d p O o i y i o E E d p O o i y i o y y d p O o i y i o t t d p O o i y i o r r d p O o i y i o E E d p O o i y i o 9 9 d p O o i y i o 8 8 d p O o i y i o 7 7 d p O o i y i o ^ ^ d p O o i y i o 9 9 d p O o i y i o 8 8 d p O o i y i o 7 7 d p O o i y i o ^ ^ d p O o i y i o [i9] i i i i o i [i8] i i o O o i y i o [i7] i i o O p s p [d^] d d p d s 8 h [p9] p p p p o o [p8] p p p p o d p o [d7] p o y s o i u [y^] u i p s 8]==],
+	},
+	{
+		id = "rush-e",
+		cat = "TikTok",
+		name = "Rush E",
+		by = "Sheet Music Boss",
+		step = 0.13,
+		tokens = [==[u u u u u u u u u u u u u u u u u u u u u u u u u u u u u u u u u u u u u u u u u 6 [80] 3 [80] 3 $ % 6 [80] 3 [80] [6u] u [80u] u [3u] u [80u] u [6u] u [80u] u [3u] u [80u] u [6u] u [80u] u [3u] i [80u] Y [6u] [80p] [3s] [80] [%d] d [90d] d [3d] s [90a] d [6s] s [80s] s [3s] a [80p] s [7a] a [(ea] a [$I] [(ea] [0WO] 3 $ % [6u] u [80u] u [3u] u [80u] u [6u] u [80u] u [3u] u [80u] u [6u] i [80u] Y [3u] [80p] s [6f] [80j] [3l] [80] [9z] l [qek] z [8l] k [0ej] l [7k] j [9qH] k [6j] f [80s] p [30g] f [$Qd] s [%Wa] p [30O] a [6ep] 3 $ % [6u] u [80u] u [3u] u [80u] u [6u] u [80u] u [3u] u [80u] u [6u] u [80u] u [3u] i [80u] Y [6u] [80p] [3s] [80] [7d] d [90d] d [3d] s [90a] d [6s] s [80s] s [3s] a [80p] s [7a] a [(Qa] a [$I] [(Qa] [0WO] 3 $ % [6u] u [80u] u [3u] u [80u] u [6u] u [80u] u [3u] u [80u] u [6u] i [80u] Y [3u] [80p] s [6f] [80j] [3l] [80] [9z] l [qek] z [8l] k [0ej] l [7k] j [9qH] k [6j] f [80s] p [30g] f [$Qd] s [%Wa] p [30O] a [6ep] 6 7 * [29d] [qe] S [6d] [qef] [9g] [qef] [6d] [qeg] [8f] [0e] d [6s] [0ed] [8f] [0e] 6 [0es] [0a] [Wr] P [7a] [Wrs] [0d] [Wrs] [7a] [Wrd] [6s] [6p] [8s] [0f] [ej] [0f] [8s] [6p] [29d] [qe] S [6d] [qef] [9g] [qef] [6d] [qeg] [8f] [0e] d [6s] [0ed] [8f] [0e] [6j] [0e] 9 [qed] 7 [qeg] [30f] [18s] [29d] [7a] [6p] [O3uf] [6psj] 3 $ % [6u] u [80u] u [3u] u [80u] u [6u] u [80u] u [3u] u [80u] u [6u] u [80u] u [3u] i [80u] Y [6u] [80p] [3s] [80] [7d] d [90d] d [3d] s [90a] d [6s] s [80s] s [3s] a [80p] s [7a] a [(Qa] a [$I] [(Qa] [0WO] 3 $ % [6u] u [80u] u [3u] u [80u] u [6u] u [80u] u [3u] u [80u] u [6u] i [80u] Y [3u] [80p] s [6f] [80j] [3l] [80] [9z] l [qek] z [8l] k [0ej] l [7k] j [9WH] k [6j] f [8es] p [7g] f d s [30a] p O a [6ep] 6 [80] 3 [80] 3 $ % 6 [80] 3 [80] 6 [80e] 3 [80e] 3 $ % 6 [80e] 3 [80e] 6 [0et] 3 [0et] 6 [etu] 3 [etu] 6 [tup] 3 [ups] 6 [psf] 3 [sfj] [6f] [ps] [80f] [ps] [3f] [ps] [80f] [ps] [6f] [ps] [80f] [ps] [3f] [ps] [80f] [ps] [6f] [ps] [80f] [ps] [3f] g [80f] D [6f] [80j] [3l] [80] [7fH] z [90fH] z [3fH] z [90fH] z [6fj] l [80fj] l [3fj] l [80fj] l [7DG] k [(QDG] k [$G] [(Qk] [0fWH] 3 $ % [6f] [ps] [80f] [ps] [3f] [ps] [80f] [ps] [6f] [ps] [80f] [ps] [3f] [ps] [80f] [ps] [6f] g [80f] D [3f] [80j] l [6x] [80b] [3m] [80] 9 m [qen] [8m] n [0eb] m [7n] b [9WV] n [6b] x [80l] j [7c] x z l [30k] j H k [6ej] 6 [yd] [ip] S d [ipf] g [ipf] [yd] [ipg] [tf] [up] d s [upd] f [up] t [ups] [ra] [ru] P a [rus] d [rus] [ra] [rud] [es] [ep] [ts] [uf] [epj] [0uf] [8ts] [6ep] [9d] [qe] S [6d] [qef] [9g] [qef] [6d] [qeg] [8f] [0e] d [6s] [0ed] [8f] [0e] [6j] [0e] 9 [qed] 7 [qeg] [30f] [18s] [29d] [7a] [6p] [O3uf] [6psj] 3 [6u] [et] [80u] [et] [3u] [et] [80u] [et] [6u] [et] [80u] [et] [3u] [et] [80u] [et] [6u] [et] [80u] [et] [3u] i [80u] Y [6u] [80p] [3s] [80] [7uO] d [90uO] d [3uO] d [90uO] d [6up] s [80up] s [3up] s [80up] s [7YI] a [(QYI] a [$I] [(Qa] [0uWO] 3 $ % [6u] [et] [80u] [et] [3u] [et] [80u] [et] [6u] [et] [80u] [et] [3u] [et] [80u] [et] [6u] i [80u] Y [3u] [80p] s [6f] [80j] [3l] [80] [9qz] l [ek] z [80l] k [ej] l [79k] j [0H] k [68j] f [0s] p [%0g] f d s [30a] p O a [6ep] 6 [^i] [ET] [*qi] [ET] [4i] [ET] [*qi] [ET] [^i] [ET] [*qi] [ET] [4i] [ET] [*qi] [ET] [^i] [ET] [*qi] [ET] [4i] I [*qi] u [^i] [q*P] [4S] [*q] [8ip] D [(qip] D [4ip] D [(qip] D [i^P] S [qi*P] S [4iP] S [qi*P] S [8uo] s [0wuo] s [5o] [0ws] [qeip] 4 5 6 [^i] [ET] [*qi] [ET] [4i] [ET] [*qi] [ET] [^i] [ET] [*qi] [ET] [4i] [ET] [*qi] [ET] [^i] I [*qi] u [4i] [q*P] S [^g] [q*J] [4L] [*q] [(Z] L [QEl] Z [*L] l [qEJ] L [8l] J [(ej] l [^J] g [q*S] P [8G] g D S [4qs] P p s [^EP] ^ [(Q] m [q*] m B [(8m] B b m [^*B] c L J [68C] c Z L [4ql] J j l [^EJ] [^JLB]]==],
+	},
+	{
+		id = "sailor-song",
+		cat = "TikTok",
+		name = "Sailor Song",
+		by = "Gigi Perez",
+		step = 0.22,
+		tokens = [==[[37I] O a S D I O a S D I O a S D I O a S D I O a S D I O a S D I O [0arW] - - 0 - - [0IP] [aD] [0rW] - - 0 - - [0PS] [IP] [rWY] - - W - - W - [rWY] - - W - - [kW] - [0rW] - - 0 - - [0IP] [aD] [0rW] - - [0GS] - [DH] 0 [aD] [rWY] - - W - - W - [rWY] - - W - - W a [0OrW] - - [0P] a - 0 S [arWY] - - [SW] D - W - [aIrY] - - [rS] D - r S [aIrY] - - [Hr] G - r - [0OrW] - - [0P] a - 0 S [arWY] - - [SW] D - [HW] - [GIrY] - H D r - - [Hr] - [GIrY] - H D r - - r a [0OrW] - - [0P] a - 0 S [arWY] - - [SW] D - W - [aIrY] - - [rS] D - r S [aIrY] - - [Hr] G - r - [0OrW] - - [0P] a - 0 S [arWY] - - [SW] D - [HW] - [GIrY] - H D r - - [Hr] - [GIrY] - H D r D - [ar] S [0GrW] G f [0f] D - [0a] - G [rWY] G f [fW] D a W a [GIrY] G f [fr] D - [ar] a G [IrY] G f [fr] D a r a [0GrW] G f f [0D] - a a 0 a G [rWY] G f [fW] D a W a [GIrY] G f [fr] D - a [ar] a G [IrY] G f [fr] D a r a [0GrW] G f f 0 D - a [0a] a G [rWY] G f f W D - - W a [GIrY] G f [fr] D a [ar] a G [IrY] G f [fr] D - r a [0GrW] G f [0f] D a [0a] a G [rWY] G f [fW] D - [DW] D [IrY] - - r - - r - [IrY] - - r - - r a [0OrW] - - [0P] a - 0 S [arWY] - - [SW] D - W - [aIrY] - - [rS] D - r S [aIrY] - - [Hr] G - r - [0OrW] - - [0P] a - 0 S [arWY] - - [SW] D - [HW] - [GIrY] - H D r - - [Hr] - [GIrY] - H D r - - r a [0OrW] - - [0P] a - 0 S [arWY] - - [SW] D - W - [aIrY] - - [rS] D - r S [aIrY] - - [Hr] G - r - [0OrW] - - [0P] a - 0 S [arWY] - - [SW] D - [HW] - [GIrY] - H D r - - [Hr] - [GIrY] - H D r D - [ar] S [0GrW] G f [0f] D - [0a] - G [rWY] G f [fW] D a W a [GIrY] G f [fr] D - [ar] a G [IrY] G f [fr] D a r a [0GrW] G f f [0D] - a a 0 a G [rWY] G f [fW] D a W a [GIrY] G f [fr] D - a [ar] a G [IrY] G f [fr] D a r a [0GrW] G f f 0 D - a [0a] a G [rWY] G f f W D - - W a [GIrY] G f [fr] D a [ar] a G [IrY] G f [fr] D - r a [0GrW] G f [0f] D a [0a] a G [rWY] G f [fW] D - [DW] D [IrY] - - r - - r - [IrY] - - r - - r a]==],
+	},
+	{
+		id = "espresso",
+		cat = "TikTok",
+		name = "Espresso",
+		by = "Sabrina Carpenter",
+		step = 0.21,
+		tokens = [==[[qetup] - u - u - u h u [wryud] - u - u a [us] d [uf] [qetup] - u - u - u h u [wryud] - u - u - - d p [9qet] - s s s f - p p p [0wrya] - o o o a d s a [9qetp] - s s s f - p p p [0wrya] - o o a d s a [9qetp] - s s s f - p p [0wrya] - o o o a d s a [9qetp] - s s s f - p p p [0wrya] - o o a d s a [9qetp] - [9qet] - [9qetg] f [9qets] o [9qet] [0wry] - [0wry] - [0wryo] p [0wrys] d [0wrys] [9qet] - [9qet] - [9qetg] f [9qets] o [9qet] [0wry] - [0wry] - [0wryo] p [0wrys] d [0wryf] [9qet] - [9qet] - [9qetf] g f [9qets] j [9qeth] [0wry] - [0wry] - [0wryf] g f [0wryp] d [0wrys] [9qet] - [9qet] - [9qetf] g f [9qets] o [9qet] [0wry] - [0wry] - o p s d f [9qet] f d s d d f f d d [0wry] f d s d d f f d d [9qet] f s s d d f f d d [0wrya] s [0wry] d [0wryf] a [0wry] p [0wry] [9qet] f s s d d f f d d [0wry] f s s d h f f d d [9qet] f s s d d f f d d [0wry] - [0wry] - [0wry] - p d p [9qet] - s s s f - p p p [0wrya] - o o o a d s a [9qetp] - s s s f - p p p [0wrya] - o o a d s a [9qetp] - s s s f - p p [0wrya] - o o o a d s a [9qetp] - s s s f - p p p [0wrya] - o o a d s a [qetup] - u - u - u - u [wryu] - u o o [uo] a d s a [9qetp] - [9qet] - [9qetg] f [9qets] o [9qet] [0wry] - [0wry] - [0wryo] p [0wrys] d [0wrys] [9qet] - [9qet] - [9qetf] g f [9qets] o [9qet] [0wry] - [0wry] - [0wryo] p [0wrys] d [0wryf] [9qet] - [9qet] - [9qetg] f [9qets] j [9qeth] [0wry] - [0wry] - [0wryf] g f [0wryp] d [0wrys] [9qet] - [9qet] - [9qetf] g f [9qets] o [9qet] [0wry] - [0wry] - o o p s d f [9qet] f d s d d f f d d [0wry] f d s d d f f d d [9qet] f s s d d f f d d [0wrya] s [0wry] d [0wryf] a [0wry] p [0wry] [9qet] f s s d d f f d d [0wry] f s s d h f f d d [9qet] f s s d d f f d d - - d p [9qet] - [9qet] s s [9qets] f [9qet] p p [9qetp] [0wrya] - [0wry] o o [0wryo] a [0wryd] s [0wrya] [9qetp] - [9qet] s s [9qets] f [9qet] p p [9qetp] [0wrya] - [0wry] o [0wryo] a [0wryd] s [0wrya] [9qetp] - [9qet] s s [9qets] f [9qet] p [9qetp] [0wrya] - [0wry] o o [0wryo] a [0wryd] s [0wrya] [9qetp] - [9qet] s s [9qets] f [9qet] p p [9qetp] [0wrya] - [0wry] o [0wryo] a [0wryd] s [0wrya] [9qet] - [9qet] s s [9qets] f [9qet] p p [9qetp] [0wrya] - [0wry] o o [0wryo] a [0wryd] s [0wrya] [9qetp] - [9qet] s s [9qets] f [9qet] p p [9qetp] [0wrya] - [0wry] o [0wryo] a [0wryd] s [0wrya] [9qetp] - [9qet] s s [9qets] f [9qet] p [9qetp] [0wrya] - [0wry] o o [0wryo] a [0wryd] s [0wrya] [9qetp] - [9qet] s s [9qets] f [9qet] p p [9qetp] [0wrya] - [0wry] o [0wryo] a [0wryd] s [0wrya]]==],
+	},
+	{
+		id = "snowfall",
+		cat = "TikTok",
+		name = "Snowfall",
+		by = "øneheart",
+		step = 0.28,
+		tokens = [==[x m [dgjl] m x m - - x B o [Bd] [Jx] [Bd] J - x b y [bp] [fx] [bp] f - x l c [xy] [lp] [cg] [lp] f - s o [4p] [8i] [efp] [8i] [ep] [8i] [efp] [8P] [5p] [9P] [Efp] [9P] [Ep] [9P] [Efs] [9i] [2u] [6i] [qu] [6t] [qu] [6t] [fq] 6 [2f] 6 [fq] 6 [fq] 6 [fps] [ls] [^p] [qs] [fpy] [qs] [py] [qs] [fsy] [JPq] [1p] [5P] [0fp] [5P] [0p] [5P] [0fu] [5jp] [5u] [9i] [Eu] [9t] [Eu] [9t] [Efu] 9 [2fu] 6 [fqu] 6 [fqu] 6 s o [4p] [8i] [efp] [8i] [ep] [8i] [efp] [8P] [5p] [9P] [Efp] [9P] [Ep] [9P] [Efs] [9i] [2u] [6i] [qu] [6t] [qu] [6t] [fq] 6 [2f] 6 [fq] 6 [fq] 6 [fps] [ls] [^p] [qs] [fpy] [qs] [py] [qs] [fsy] [JPq] [1p] [5P] [0fp] [5P] [0p] [5P] [0fu] [5jp] [5u] [9i] [Eu] [9t] [Eu] [9t] [Efu] 9 [2fu] 6 [fqu] 6 [fqu] 6 s o [4p] [8i] [efp] [8i] [ep] [8i] [efp] [8P] [5p] [9P] [Efp] [9P] [Ep] [9P] [Efs] [9i] [2u] [6i] [qu] [6t] [qu] [6t] [fq] 6 [2f] 6 [fq] 6 [fq] 6 [fps] [ls] [^p] [qs] [fpy] [qs] [py] [qs] [fsy] [JPq] [1p] [5P] [0fp] [5P] [0p] [5P] [0fu] [5jp] [5u] [9i] [Eu] [9t] [Eu] [9t] [Efu] 9 [2fu] 6 [fqu] 6 [fqu] 6 s o [4p] [8i] [efp] [8i] [ep] [8i] [efp] [8P] [5p] [9P] [Efp] [9P] [Ep] [9P] [Efs] [9i] [2u] [6i] [qu] [6t] [qu] [6t] [fq] 6 [2f] 6 [fq] 6 [fq] 6 [fps] [ls] [^p] [qs] [fpy] [qs] [py] [qs] [fsy] [JPq] [1p] [5P] [0fp] [5P] [0p] [5P] [0fu] [5jp] [5u] [9i] [Eu] [9t] [Eu] [9t] [Efu] 9 [2fu] 6 [fqu] 6 [fqu] 6 s o [4p] [8i] [efp] [8i] [ep] [8i] [efp] [8P] [5p] [9P] [Efp] [9P] [Ep] [9P] [Efs] [9i] [2u] [6i] [qu] [6t] [qu] [6t] [fq] 6 [2f] 6 [fq] 6 [fq] 6 [fps] [ls] [^p] [qs] [fpy] [qs] [py] [qs] [fsy] [JPq] [1p] [5P] [0fp] [5P] [0p] [5P] [0fu] [5jp] [5u] [9i] [Eu] [9t] [Eu] [9t] [Efu] 9 [2fu] 6 [fqu] 6 [fqu] 6 f l f l f l f - f J f J f J f - f j f j f j f - f s g f s f s f s f s g f s f s f]==],
+	},
+	{
+		id = "sweater-weather",
+		cat = "TikTok",
+		name = "Sweater Weather",
+		by = "The Neighbourhood",
+		step = 0.28,
+		tokens = [==[P s P d [^@(] s P d [851] s s P d [52] s d s [^4] P s P d [^@(] s P d [851] o s d s [52] P o P s P o s [^4] o o s s s s [s@] ^ o [s(] s [s^] s 1 P 5 [s8] s [s5] s 5 [s2] P [s5] P [P2] s [d^] 4 [d^] [d4] [d@] ^ P [P(] g ^ d 1 5 [d8] s [d5] s [d5] d [d2] [d5] [d2] [s^] 4 [^P] [o4] @ [s^] [s(] [s^] s [s@] [^P] P ( ^ 1 5 8 [s5] s [s1] [d5] d ( 5 5 [d2] [s5] 2 5 [P2] [P5] 2 ^ [d4] [s^] 4 ^ [P4] [^P] 4 @ [s^] [d(] ^ @ [^P] [P(] ^ 1 [s5] [s8] 5 [s1] P 5 P ( 5 [s5] s [s2] s [s5] [s2] s [s5] P [P2] P 5 [d2] ^ 4 ^ [s4] [s^] 4 [s^] 4 [s^@(] d s P o D [d851] o D [d52] P [s^4] P s P [s^@(] d s P o D [d851] o D [d52] s s P p p o p P P P]==],
+	},
+	{
+		id = "beautiful-things",
+		cat = "TikTok",
+		name = "Beautiful Things",
+		by = "Benson Boone",
+		step = 0.3,
+		tokens = [==[d s P [(o] o o i [^P] d g [4h] g h d [5d] d g [@h] g h d [^d] s d s [qs] d s P [(o] o o i [^P] d g [4h] g h d [5d] d g [@h] g h d [^d] s d s [qs] 4 P P [@J] d s P [^P] d g [4h] g h d [5d] d g [@h] g h d [^d] d s d s s [4s] 4 P P [@J] d s P [^P] d g [4h] g g h d d [5g] P @ s d [^D] d s P [4D] s d [^D] d s P [4D] d [^P] ^ ^ ^ ^ ^ ^ q q q [qs] [gq] q [hq] q [gq] [gq] q [hq] [hw] w [Pw] [dw] w [Jw] [(h] ( ( [(s] ( [(d] [dE] E E [Es] E [dE] [dq] q [pq] [dq] q [Pq] d s P d s P [(o] ( ( [(s] ( [(d] [^d] ^ ^ [^s] ^ [^d] [dq] q q q q [Pq] [dw] [sw] P w [dw] [sw] P w [(o] ( ( [(s] ( [(d] [^d] ^ ^ [^s] ^ [^d] [dq] q q q q [Pq] [dq] [qs] P q [dq] [qs] P q [^P]]==],
+	},
+	{
+		id = "past-lives",
+		cat = "TikTok",
+		name = "Past Lives",
+		by = "sapientdream",
+		step = 0.4,
+		tokens = [==[[8t] - - s - a - [5p] - o - [3O] - - u - [4y] - u o - y u y 5 - - u - [4y] - u o - y u y 5 - - 8 - s - s - [8s] s d d [tf] - h - [5a] - a - [wa] - a [%a] a s s [%d] - a s 4 - h - [qf] - h - [5a] - h - [wf] - d - 4 - h - [qf] - h - [5a] - a - [ws] - d f 1 - s - [8s] - s s [1s] s d d [wf] - h - 5 - a - [9a] - a [%f] f f f [%f] - d s p 4 - h - [tf] - h - [5a] - h - [yf] - d - 4 - h - [tf] - h - [5a] - h - [yf] - d - [18]]==],
+	},
+	{
+		id = "see-you-again",
+		cat = "TikTok",
+		name = "See You Again",
+		by = "Wiz Khalifa ft. Charlie Puth",
+		step = 0.22,
+		tokens = [==[g l J d J - l - z - l - J - l - g l J d J - l - z - l - J - l - g l J d J - l - z - l - J - l - g l J d E y i o [yi] E - t t t - y y - i - o p o i y t E w - t t E E y - i - o [yi] E t t E t - y y i o P s d s P o o s s P P i o s s P P y y - t - y y - t - y y - t - y - i - y - t E E - w - E t - y t E - w - E E E t - y E - w - E E E t - E y y - t - y y - t - y y - t - y - i - y - t E E - w - E t - y t E - w - E E E t - y E - w - E E E t - E y - E - E - E - E - E - E - E E - E - E - w y - E - E - E - E - E - t - E E - E - E - w y - E - E - E - E - E - E - E E - E - E - w y - E - E - E - E t - E E y i o [yi] E - t t t - y y - i - o p o i y t E w - t t E E y - i - o [yi] E t t E t - y y i o P s d s P o o s s P P i o s s P P P p o i P p o p - o i y q - w - E - t - y y - t - y y - t - y y - t - y - i - y - t - E E - w - E t E y y - t - y y - t - y y - t - y - i - y - t - E E - w - E t - y t E - w - E E E t - y E - w - E E E t - E y y - t - y y - t - y y - t - y - i - y - t - E E - w - E t - y t E - w - E E E t - y E - w - E E E t - E y - E - E - E - E - E - E - E E - E - E - w y - E - E - E - E - E - t - E E - E - E - w y - E - E - E - E - E - E - E E - E - E - w y - E - E - E - E y - E E y i o [yi] E t y E o o o - o - i i y - i o t - y - Y s P d s P p o o - p P - s - P E y i o [yi] E - t t t - y y - i - o p o i y t E w - t t E E y - i - o [yi] E t t E t - y y i o P s d s P o o s s P P i o s s P P P p o i P p o p - o i y q - w - E - t - y y - t - y y - t - y y - t - y - i - y - t - E E - w - E t E P p o i P p o p - o i y q - w - E - t - y y - t - y y - t - y y - t - y - i - y - t - E E - w - E t [qE]]==],
+	},
+	{
+		id = "flowers",
+		cat = "TikTok",
+		name = "Flowers",
+		by = "Miley Cyrus",
+		step = 0.24,
+		tokens = [==[t r e 6 - - 6 6 [8t] [0r] [8e] 9 - - 9 9 [0t] [9e] [8r] 5 - w [5r] 5 [6w] 9 [06] 8 - - 8 8 [9t] [8r] [7e] 6 - - 6 6 [8t] [0r] [8e] 9 - - 9 9 [0t] [9e] [8r] 5 - w [5r] 5 [6w] 9 [06] 8 - - 8 8 [9y] 8 [7y] 6 y y y [6t] y 6 [8e] 0 [8y] 9 y y y [9t] y 9 - - r 3 t e r - e r e r t - y - - [6u] u [6u] [8y] [0t] [8u] [9i] - 9 - 9 0 9 8 5 - [5y] y [5y] [6t] [9e] [6u] 8 - - 8 8 t 8 r 6 u [6u] u [6u] [8y] [0t] [8u] [9i] - 9 - 9 0 9 8 5 y [5y] t [5u] [6y] [9y] t 6 y [8t] e t - 8 8 e w 0 6 - [6o] u [6o] [8u] [0o] [8p] 9 u [9y] t 9 0 9 8 5 y [5y] y [5o] 6 9 i [6u] [8u] - - 8 7 u y [7t] [4e] - u [4y] 4 [5t] [8r] [4r] 3 - - t - e 6 u u [6u] [6u] [8u] 0 [8i] 9 i i [9i] [9i] [0i] [9y] [8y] 5 y y [5y] [5y] [6y] 9 [6u] 8 u u [8u] [7o] o y t e 6 - - 6 6 [8t] [0r] [8e] 9 - - 9 9 [0t] [9e] [8r] 5 - w [5r] 5 [6w] 9 [06] 8 - - 8 8 [9t] [8r] [7e] 6 - - 6 6 [8t] [0r] [8e] 9 - - 9 9 [0t] [9e] [8r] 5 w w [5r] 5 [6w] 9 [06] 8 - - 8 8 [9y] 8 [7y] 6 y y y [6t] y 6 [8e] 0 [8y] 9 y y y [9t] y 9 - - r 3 t e r - e r e r t - y - - [6u] u [6u] [8y] [0t] [8u] [9i] - 9 - 9 0 9 8 5 - [5y] y [5y] [6t] [9e] [6u] 8 - - 8 8 t 8 r 6 u [6u] u [6u] [8y] [0t] [8u] [9i] - 9 - 9 0 9 8 5 y [5y] t [5u] [6y] [9y] t 6 y [8t] e t - 8 8 e w 0 6 - [6o] u [6o] [8u] [0o] [8p] 9 u [9y] t 9 0 9 8 5 y [5y] y [5o] 6 9 i [6u] [8u] - - 8 7 u y [7t] [4e] - u [4y] 4 [5t] [8r] [4r] 3 - - t - e 6 u u [6u] [6u] [8u] 0 [8i] 9 i i [9i] [9i] [0i] [9y] [8y] 5 y y [5y] [5y] [6y] 9 [6u] [8u] u [8u] u [8o] [8o] [7y] t [7e] 6 u [6u] u [6u] [8u] 0 [8i] 9 i [9i] i [9i] [0i] [9y] [8y] 5 y [5y] y [5y] [6o] 9 [6p] 8 o u 8 - e w 0 [8y] 6 y y y t y - e - y 9 y y y t y - - r - t e r - e r e r t - y 0 - 3 0 3 0 - - [6u] u [6u] [8y] [0t] [8u] [9i] - 9 - 9 0 9 8 5 - [5y] y [5y] [6t] [9e] [6u] 8 - - 8 8 t 8 r 6 u [6u] u [6u] [8y] [0t] [8u] [9i] - 9 - 9 0 9 8 5 y [5y] t [5u] [6y] [9y] t 6 y [8t] e t - 8 8 e w 0 6 - [6o] u [6o] [8u] [0o] [8p] 9 u [9y] t 9 0 9 8 5 y [5y] y [5o] 6 9 i [6u] [8u] - - 8 7 u y [7t] [4e] - u [4y] 4 [5t] [8r] [4r] [0r] - - 0 0 [7u] [%y] [3t] [4e] - u [4y] 4 [5t] 8 [4y] 3 - - o u p 6 u u [6u] [6u] [8u] 0 [8i] 9 i i [9i] [9i] [0i] [9y] [8y] 5 y y [5y] [5y] [6y] 9 [6u] 8 u u [8u] [eo] [ow] [0y] t [8e] 6 u u [6u] [6u] [8u] 0 [8i] 9 i i [9i] [9i] [0i] [9y] [8y] 5 y y [5y] [5y] [6y] 9 [6u] 8 - - 8 8 8 5 1 8]==],
+	},
+	{
+		id = "a-thousand-years",
+		cat = "TikTok",
+		name = "A Thousand Years",
+		by = "Christina Perri",
+		step = 0.25,
+		tokens = [==[[fost] [fost] [fost] [dor] [efps] [efps] [efps] [dpw] [gpqs] [gpqs] [gpqs] s [fost] [fost] [adow] s a o [4t] 8 q t q 8 [4t] 8 q u y 8 t [8t] 0 w t w 0 [8t] 0 w o i u [6t] 0 e o i u [5r] 9 [tw] e r [4t] 8 q t q 8 [4t] 8 q t u y t [8t] 0 w t w 0 [8t] 0 w [ot] i u [6t] 0 e o i u [5r] 9 [tw] e r [4e] 8 q e q 8 [4ip] 8 q [aeo] q 8 [6ps] 0 e t e 0 [5ao] [8u] [0o] u w [tu] [ow] u 0 [8p] w [ot] [7u] [tw] r [6u] [0o] u e [tu] [eo] u 0 [6p] 0 [eo] [5u] [0t] [tw] t [4it] 8 q e q [8u] [4e] 8 [qt] t t y t [5iy] 9 w [ru] w 9 [5w] [4s] 8 q [ae] q 8 [4o] [4t] 8 q t q 8 [4t] 8 q u y 8 t [8t] 0 w t w 0 [8t] 0 w o i u [6t] 0 e o i u [5r] 9 [tw] e r [4t] 8 q t q 8 [4t] 8 q t u y t [8t] 0 w t w 0 [8t] 0 w [ot] i u [6t] 0 e o i u [5r] 9 [tw] e r [4e] 8 q e q 8 [4ip] 8 q [aeo] q 8 [6ps] 0 e t e 0 [5ao] [8u] [0o] u w [tu] [ow] u 0 [8p] w [ot] [7u] [tw] r [6u] [0o] u e [tu] [eo] u 0 [6p] 0 [eo] [5u] [0t] [tw] t [4it] 8 q e q [8u] [4e] 8 [qt] t t y t [5iy] 9 w [ru] w 9 [5y] 9 w [ru] w 9 [8u] [0o] u w [tu] [ow] u [0u] [8p] w [ot] [7u] [tw] r [6u] [0o] u e u [tu] [eo] u [0u] [6p] 0 [eo] [5u] [0t] [tw] t [4it] 8 q e q [8u] [4e] 8 [qt] t t y t [5iy] 9 w [ru] w 9 [5o] 9 w r w 9 8 0 w [lst] w 0 [8ak] 0 w [hot] w 0 [6fu] 0 e [lst] e 0 [6ak] 0 e [ftu] e 0 [4gi] 8 q [dez] q 8 [4ls] 8 q [eho] q 8 [5gi] 9 w [frx] w 9 [5dz] 9 w [gir] w 9 4 8 q e q 8 [4t] 8 q [ey] q 8 [6u] 0 e t e 0 [5y] 9 w r w 9 4 8 q e q 8 [4ip] 8 q [aeo] q 8 [6ps] 0 e t e 0 [5ado] [8u] [0o] u w [tu] [ow] u 0 [8p] w [ot] [7u] [tw] r [6u] [0o] u e [tu] [eo] u 0 [6p] 0 [eo] [5u] [0t] [tw] t [4it] 8 q e q [8u] [4e] 8 [qt] t t y t [5iy] 9 w [ru] w 9 [5y] 9 w [ru] w 9 [8u] [0o] u w [tu] [ow] u 0 [8p] w [ot] [7u] [tw] r [6u] [0o] u e u [tu] [eo] u 0 [6p] 0 [eo] [5u] [0t] [tw] t [4it] 8 q e q [8u] [4e] 8 [qt] t t y t [5iy] 9 w [ru] w 9 [5y] 9 w r w 9 4 8 q i q 8 [4u] 8 q y q 8 [8t] 0 w o w 0 [8i] 0 w u w 0 [8t] 0 q i q 8 [4u] 8 q y q 8 [6t] 0 e u e 0 [5y] 9 w r w 9 [8tw]]==],
+	},
+	{
+		id = "runaway",
+		cat = "TikTok",
+		name = "Runaway",
+		by = "Kanye West",
+		step = 0.25,
+		tokens = [==[x x x f Z Z Z D L L L S j j H x [W3] 0 W r [xW] 0 W r [W3] 0 W r [xW] 0 W r [W3] 0 W r [xW] 0 W r [W3] 0 W r [fW] 0 W r [W@] ( W r [ZW] ( W r [W@] ( W r [ZW] ( W r [W@] ( W r [ZW] ( W r [W@] ( W r [WD] ( W r [0!] * 0 W [L0] * 0 W [0!] * 0 W [L0] * 0 W [0!] * 0 W [L0] * 0 W [0!] * 0 W [S0] * 0 W [60] * 0 e [j0] * 0 e [60] * 0 e [j0] * 0 e [60] * 0 e [H0] * 0 e [60] * 0 e x O O [f30] a W [rp] W [O0] W [rO] [fW] [a0] W [rp] W [O0] W [rO] [D@(] S [WD] r W ( W r W ( W r W ( [WH] [rH] [WH] [G(] [WG] [rG] W [f(] W [rG] W ( [fW] r [WG] ( [WH] [rG] [f*!] 0 W 0 * 0 W 0 * 0 W 0 * [f0] W [f0] * a 0 [aW] 0 * 0 [WO] [a0] * [O0] W [a0] * [O0] [pWS] 6 f 0 e 0 * 0 e 0 * 0 e 0 * [f0] [fe] [f0] [a*] 0 [ea] 0 * [O0] e [a0] * [O0] e [a0] * [S0] [ea] [30] [uW] [r0] [uW] [ra0] [uaW] [ra0] [uaW] [r0] [uaW] [ra0] [ufW] [r0] [uaW] [r0] [uWO] [r0] [uW] [r0] [uW] [ra0] [uaW] [ra0] [uraW] [uaW] [ra0] [ufW] [uOD] [urS] [D@(] [YW] [r(] [YW] [rD(] [fYWH] [raD(] [fYWH] [r(] [fYWH] [rGD(] [fYWH] [r(] [YWGD] [r(] [fYWS] [r(] [YW] [r(] [YW] [rS(] [fYWSO] [rS(] [fYWSO] [r(] [fYWSO] [rS(] [YWOGD] [r(] [YWOGD] [rf(] [*!] [T0] [W*] [T0] [WS*] [fTSO0] [WS*] [fTSO0] [W*] [fTSO0] [WS*] [TOGD0] [W*] [TOGD0] f [T0] [W*] [T0] [W*] [T0] [WS*] [fTSO0] [WS*] [fTSO0] [W*] [fTSO0] [WS*] [TOGD0] [W*] [pTGD0] [fW*] 6 [T0] [e*] [aT0] [ea*] [aT0] [e*] [aT0] [e*] [TO0] [e*] [TO0] a a a a O [SI] [aO] [W3] 0 W r [xW] 0 W r [W3] 0 W r [xW] 0 W r [W3] 0 W r [xW] 0 W r [W3] 0 W r [fW] 0 W r [W@] ( W r [ZW] ( W r [W@] ( W r [ZW] ( W r [W@] ( W r [ZW] 5 ( W r [W@] ( W r [WD] ( W r [0!] * 0 W [L0] * 0 W [0!] * 0 W [L0] * 0 W [0!] * 0 W [L0] * 0 W [0!] * 0 W [S0] * 0 W [60] * 0 e [j0] * 0 e [60] * 0 e [j0] * 0 e [60] * 0 e [H0] * 0 e [60] * 0 e f O O [f30] a W [rp] W [O0] W [rO] [fW] [a0] W [rp] W [O0] W [rO] [D@(] S [WD] r W ( W r W ( W r W ( [WH] [rH] [WH] [G(] [WG] [rG] W [f(] W [rG] W ( [fW] r [WG] ( [WH] [rG] [f*!] 0 W 0 * 0 W 0 * 0 W 0 * [f0] W [f0] * a 0 [aW] 0 * 0 [WO] [a0] * [O0] W [a0] * [O0] [pWS] 6 f 0 e 0 * 0 e [30] [uW] [r0] [uW] [ra0] [uaW] [ra0] [uaW] [r0] [uaW] [ra0] [ufW] [r0] [uaW] [r0] [uWO] [r0] [uW] [ra0] [uaW] [ra0] [uraW] [uaW] [ra0] [ufW] [uOD] [urS] [D@(] [YW] [r(] [YW] [rD(] [fYWH] [raD(] [fYWH] [r(] [fYWH] [rGD(] [fYWH] [r(] [YWGD] [r(] [fS*!] [T0] [W*] [T0] [W*] [T0] [WS*] [fTSO0] [WS*] [fTSO0] [W*] [fTSO0] [WS*] [TOGD0] [W*] [OGD0] f [T0] [W*] [T0] [W*] [T0] [WS*] [fTSO0] [WS*] [fTSO0] [W*] [fTSO0] [WS*] [TOGD0] [W*] [TOGD0] f [T0] [W*] [T0] [W*] [T0] [WS*] [fTSO0] [WS*] [fTSO0] [W*] [fTSO0] [WS*] [TOGD0] [W*] [pTGD0] [fW*] 6 [T0] [e*] [T0] [e*] [T0] [e*] [kT0] [e*] k [T0] k [e*] [kT0] [e*] [TH0] [e*] [T0] [e*] H x x x f]==],
+	},
+	{
+		id = "world-revolving",
+		cat = "TikTok",
+		name = "THE WORLD REVOLVING",
+		by = "Toby Fox · Deltarune",
+		step = 0.11,
+		tokens = [==[[ej] - [tx] - [0Z] - [tx] - [eZ] - [tx] - 0 - [tx] - e - [tx] - [0Z] - [tx] - [eZ] - [tx] - 0 - [tx] - [ql] - W - 8 - [Wg] - q - W - [8j] - W - [qv] - W - [8c] - W - [ql] - W - [8z] - W - [ex] - [tx] - [0Z] - [tx] - [eZ] - [tx] - 0 - [tx] - e - [tx] - [0Z] - [tx] - [eZ] - [tx] - 0 - [tx] - [qs] - - i - - p - - [wf] - - g f [wd] - - [ej] - [tx] - [0Z] - [tx] - [eZ] - [tx] - 0 - [tx] - e - [tx] - [0Z] - [tx] - [eZ] - [tx] - 0 - [tx] - [ql] - W - 8 - [Wg] - q - W - [8j] - W - [qv] - W - [8c] - W - [ql] - W - [8z] - W - [ex] - [tx] - [0Z] - [tx] - [eZ] - [tx] - 0 - [tx] - e - [tx] - [0Z] - [tx] - [eZ] - [tx] - 0 - [tx] - [ql] - - z - - j - - [wx] - - c x [wz] - - [qs] - e - 8 - e - q - e - 8 - e - w - [rs] - [9a] - [rs] - [wh] - r - [9a] - [rs] - e - t - 0 - t - e - t - 0 - t - 0 - [ws] - [7a] - [wp] - [0o] - w - [7a] - w - [qs] - [ea] - [8s] - [eh] - q - e - [8h] - [ej] - [8h] - 0 - [5g] - [0f] - 8 - 0 - [5s] - 0 - [9d] - q - 6 - [qp] - 9 - q - [6d] - q - [Wf] - r - 0 - [rg] f [Wd] - r - 0 - r - [qs] - e - 8 - e - q - e - 8 - e - w - [rs] - [9a] - [rs] - [wh] - r - [9a] - [rs] - e - t - 0 - t - e - t - 0 - t - 0 - [ws] - [7a] - [wp] - [0o] - w - [7a] - w - [qs] - [ea] - [8s] - [eh] - q - e - [8h] - [ej] - [8h] - 0 - [5g] - [0f] - 8 - 0 - [5s] - 0 - [9d] - q - 6 - [qp] - 9 - q - [6d] - q - [Wf] - r - 0 - [rg] f [Wd] - r - 0 - r - q - [es] - [8a] - [es] - [qh] - [es] - [8a] - [es] - [wj] - [rs] - [9a] - [rs] - [wk] - [rs] - [9a] - [rs] - [el] - [tk] l k [0j] - [th] - [ef] - [ts] - [0a] - [ts] - [0G] - [ws] - [7a] - [ws] - [0h] - [ws] - [7a] - [ws] - [qj] - [eh] j h [8g] - [ef] - [qd] - [es] - [8d] - [eg] - [8f] - [0s] - [5o] - [0s] - [8f] - 0 - 5 - [0s] - [9d] - [qp] - [6i] - [qp] - [9d] - q - [6g] - q - [Wf] - r - 0 - [rg] f [Wd] - r - 0 - r - q - [es] - [8a] - [es] - [qh] - [es] - [8a] - [es] - [wj] - [rs] - [9a] - [rs] - [wk] - [rs] - [9a] - [rs] - [el] - [tk] l k [0j] - [th] - [ef] - [ts] - [0a] - [ts] - [0G] - [ws] - [7a] - [ws] - [0h] - [ws] - [7a] - [ws] - [qj] - [eh] j h [8g] - [ef] - [qd] - [es] - [8d] - [eg] - [8f] - [0s] - [5o] - [0s] - [8f] - 0 - 5 - [0s] - [9d] - [qp] - [6i] - [qp] - [9d] - q - [6g] - q - [3f] - - g f [%d] - - [qs] - W - 8 - W - q - W - 8 - W - q - [Ws] - [8P] - [WO] - [qo] - W - [8i] - [Wu] - 8 - 0 - 5 - 0 - 8 - 0 - 5 - 0 - w - [ru] - [9i] - [ru] - [wy] - r - [9o] - r - [qs] - W - 8 - W - q - W - 8 - W - q - [Ws] - [8a] - [Ws] - [qh] - W - [8s] - [Ws] - t - u - w - u - t - u - w - [ud] s [wa] - y - [es] - y - [rd] - y - [wa] - y - [qs] - W - 8 - W - q - W - 8 - W - q - [Ws] - [8P] - [WO] - [qo] - W - [8i] - [Wu] - 8 - 0 - 5 - 0 - 8 - 0 - 5 - 0 - w - [ru] - [9i] - [ru] - [wy] - r - [9o] - r - [qs] - W - 8 - W - q - W - 8 - W - q - [Ws] - [8a] - [Ws] - [qh] - W - [8s] - [Ws] - t - u - w - u - t - u - w - [ud] s [wa] - y - [es] - y - [rd] - y - [wa] - y - [qs] - e - 8 - e - q - e - [8o] - e - [wf] - r - [9g] - r - [wd] - r - 9 - [rs] - [es] - t - 0 - t - e - t - [0o] - t - [wf] - r - [9g] - r - [wd] - r - [9s] - r - [qs] - e - 8 - e - q - e - [8o] - e - [wf] - r - [9g] - r - [wd] - r - 9 - [rs] - [es] - t - 0 - t - e - t - [0o] - t - [wf] - r - [9g] - r - [wd] - r - [9s] - r - [qs] - e - 8 - e - q - e - [8h] - e - [wx] - r - [9c] - r - [wz] - r - 9 - [rl] - [el] - t - 0 - t - e - t - [0h] - t - [wx] - r - [9c] - r - [wz] - r - [9l] - r - [ql] - e - 8 - e - q - e - [8h] - e - [wx] - r - [9c] - r - [wz] - r - 9 - [rl] - [el] - t - 0 - t - e - t - [0h] - t - [wx] - r - [9c] - r - [wz] - r - [9l] - r - [il] - - h - - [ox] - - c - - z - - l - [pl] - - h - - [ox] - - c - - z - - l - - [il] - - h - - [ox] - - c - - z - - l - [pl] - - h - - [Ox] - - c - - [Oz] - - [sl] - - [pj] l x b]==],
+	},
+	{
+		id = "all-my-fellas",
+		cat = "TikTok",
+		name = "ALL MY FELLAS",
+		by = "Fuerza Regida",
+		step = 0.2,
+		tokens = [==[[9yipdf] e 9 [es] f [0rofh] [WOrfg] [eusf] k l k h k h [0f] d [ef] p [0o] s [eusf] [WYDa] [9yipdf] e 9 [es] f [0rofh] [WOrfj] [eusf] k l z l k h [0f] d [ef] p [0o] s [eusf] [WYDa] [9yipdf] e 9 [es] f [0rofh] [WOrfg] [eusf] k l k h k h [0f] d [ef] p [0o] s [eusf] [WYDa] [9yipdf] e 9 [es] f [0rofh] [WOrfj] [eusf] k l z l k h [0f] d [ef] p [0o] s [eusf] [WYDa] [9yipdf] e 9 [es] f [0rofh] [WOrfg] [eusf] k l k h k h [0f] d [ef] p [0o] s [eusf] [WYDa] [9yipdf] e 9 [es] f [0rofh] [WOrfj] [eusf] k l z l k h [0f] d [ef] p [0o] s [eusf] [WYDa] [9yipdf] e 9 [es] f [0rofh] [WOrfg] [eusf] k l k h k h [0f] d [ef] p [0o] s [eusf] [WYDa] [9yipdf] e 9 [es] f [0rofh] [WOrfj] [eusf] k l z l k h [0f] d [ef] p [0o] s [eusf] [WYDa] [9yipdf] e 9 [es] f [0rofh] [WOrfgl] [eusfk] h [sf] [9ad] [os] [5ua] [to] 8 u [9i] o [0p] a [qs] d [O0ya] [O0rua] [O0rak] [Oyah] G g [9yipdf] e 9 e [0rofh] [WOrfg] [eusf] [eusf] [WYDa] [9yipdf] e 9 e [0rofh] [WOrfg] [eusf] [eusf] [WYDa] [9yipdf] e 9 e [0rofh] [WOrfg] [eusf] [eusf] [WYDa] [9yipdf] e 9 e [0rofh] [WOrfg] [eusf] [eusf] [WYDa] [9yipdf] e 9 e [0rofh] [WOrfg] [eusf] [eusf] [WYDa] [9yipdf] e 9 e [0rofh] [WOrfg] [eusf] [eusf] [WYDa] [9yipdf] e 9 e [0rofh] [WOrfg] [eusf] [eusf] [WYDa] [9yipdf] e 9 e [0rofh] [WOrfg] [eusf] [eusf] [WYDa] [9yipdf] e 9 e [0rofh] [WOrfg] [eusf] [eusf] [WYDa] [9yipdf] e 9 e [0rofh] [WOrfg] [eusf] [eusf] [WYDa] [yipdfx] z c j [OH0rf] f k [tusfl] h z x [tupf] h j J [O0ruadk] k k [O0ruak] f l H [9yipdf] e 9 [es] f [0rofh] [WOrfg] [eusf] k l k h k h [0f] d [ef] p [0o] s [eusf] [WYDa] [9yipdf] e 9 [es] f [0rofh] [WOrfj] [eusf] k l z l k h [0f] d [ef] p [0o] s [eusf] [WYDa] [9yipdf] e 9 [es] f [0rofh] [WOrfg] [eusf] k l k h k h [0f] d [ef] p [0o] s [eusf] [WYDa] [9yipdf] e 9 [es] f [0rofh] [WOrfj] [eusf] k l z l k h [0f] d [ef] p [0o] s [eusf] [WYDa] [9yipdf] e 9 [es] f [0rofh] [WOrfg] [eusf] k l k h k h [0f] d [ef] p [0o] s [eusf] [WYDa] [9yipdf] e 9 [es] f [0rofh] [WOrfj] [eusf] k l z l k h [0f] d [ef] p [0o] s [eusf] [WYDa] [9yipdf] e 9 [es] f [0rofh] [WOrfg] [eusf] k l k h k h [0f] d [ef] p [0o] s [eusf] [WYDa] [9yipdf] e 9 [es] f [0rofh] [WOrfj] [eusf] k l z l k h [0f] d [ef] p [0o] s [eusf] [WYDa]]==],
+	},
+	{
+		id = "cat-vibing",
+		cat = "TikTok",
+		name = "Ievan Polkka (Cat Vibing)",
+		by = "meme",
+		step = 0.2,
+		tokens = [==[r [03r] u u - I [03o] u u I o [29I] y y I [03o] u u r [03r] u u - I [03o] u u I o [29I] y y I [03o] u u r [03a] a a p o [29I] y y y y [29p] p p o I [03o] u u o [03a] a a p o [29I] y y I [29p] p p o I [03o] u u r [03r] u u - I [03o] u u I o [29I] y y I [03o] u u r [03r] u u - I [03o] u u I o [29I] y y I [03o] u u r [03a] a a p o [29I] y y y y [29p] p p o I [03o] u u o [03a] a a p o [29I] y y I [29p] p p o I [03o] u u r [03r] u u - I [03o] u u I o [29I] y y I [03o] u u r [03r] u u - I [03o] u u I o [29I] y y I [03o] u u r [03a] a a p o [29I] y y y y [29p] p p o I [03o] u u o [03a] a a p o [29I] y y I [29p] p p o I [03o] u u r [03r] u u - I [03o] u u I o [29I] y y I [03o] u u r [03r] u u - I [03o] u u I o [29I] y y I [03o] u u r [03a] a a p o [29I] y y y y [29p] p p o I [03o] u u o [03a] a a p o [29I] y y I [29p] p p o I [03o] u u r]==],
+	},
+	{
+		id = "iris-out",
+		cat = "TikTok",
+		name = "IRIS OUT",
+		by = "Kenshi Yonezu",
+		step = 0.155,
+		tokens = [==[[59w] r y O o I o a d g h [adkovz] - [4i] [8OqsW] [4g] [Os] [8qW] i 4 s [aqtW] s O 4 [iq] 8 [8s] [DhtwY] [8l] [Dh] [twY] s 8 h [GotY] h D 8 [st] w [5a] [9dhrw] [5k] [dh] [9rw] [aH] 5 h [girw] D d [5s] [6a] [7d] [8s] [DhtwY] [8l] [Dh] [twY] s 8 r t y [8tu] 8 [4i] [8OqsW] [4g] [Os] [8qW] i 4 s [aqtW] s O 4 [iq] 8 [8s] [DhtwY] [8l] [Dh] [twY] s 8 h [GotY] h D 8 [st] w [5a] [9dhrw] [5k] [dh] [9rw] [kVz] 5 v [cirw] Z z [5l] [6k] [7z] [8l] h [DtwY] d [8s] o Y y [8t] - 8 - [48iW] o [48iW] Y [48tW] Y [48W] 4 [8iW] 8 o [8I] o [8P] o 8 i [8Y] [7y] Y [7y] E [5w] y 5 y [5Y] 5 [8y] t [8t] t 8 t 8 [ghls] 8 [48iW] o [48iW] Y [48tW] Y [48W] 4 [8iW] 8 o [8I] o [8P] o 8 i [8Y] [7y] Y [7y] E [5w] y 5 y [5Y] 5 [8y] t t t t - s s s s [4s] [gHlqW] [8t] t [qtW] t [4iOs] 8 7 8 [%s] s [4s] s [8s] [(Dhlw] [5t] t [(tw] t [8osY] w Q w [(s] s [8s] s [5d] [hkrwz] [9y] y [rwy] y [5ado] w W w [dq] [(d] [9d] d [8D] [(8hlZ] [5Y] y [(8Y] y [8t] w Q w [5s] s [8s] s [4s] [gHlqW] [8t] t [qtW] t [4iOs] 8 [7D] [8D] [%D] s [4D] s [8D] D [(8DhlZ] D [5D] D [(8DhlZ] D [8D] w Q w [(DY] [8gi] [59adhow] [gi] [ho] [ho] O a s [59Hw] [6eho] [7dgr] [Ds] [5adw] [8st] - [7r] - [8t] - [fLS] [fx] [6HLVx] [OTu] [efHx] [OTu] [%CGlWZ] [CGlZ] [ItY] [CGlZ] W [fx] [DItYZ] [*HLVx] [OTu] [fHWx] [OTu] [*CGHT] [CGH] [OTu] [CGH] W [fx] [DOTuZ] [8HltV] [bjOtY] [HVW] [fOtxY] [*fLST] [fOTux] [6eHV] [LOTux] [%lmW] [HIltVY] [CGjW] [fHItxY] [DGZ] % [OtY] - [6HLVx] [OTu] [efHx] [OTu] [%CGlWZ] [CGlZ] [ItY] [CGlZ] W [fx] [DItYZ] [8kntZ] [LOt] [%knWZ] [bjOt] [*HLTVx] [Ou] [LST] [LOSu] [eHLVx] [bfjpS] [HV] [fpSx] [HlVW] [bDjOs] [HV] [fOsx] [LST] - [Lx] - [*fLS] [HW] [hw] [GQ] [0f] [6S] [fHLOTu] [eh] H [fOTu] S [%sW] [DHIltY] [fW] G [DItY] s [*S] [fHLOTu] [hW] H [fOTu] S [*fT] [HLOTux] [lW] L [HOTu] f [8Ht] Z [HlOtVY] v [CW] c [OtxY] Z [*Tx] l [fHOTuZ] L [ek] j [HOTu] h [%HW] j [DHIstY] h [HW] f [DItY] S [%sW] O s D [%HV] - [6e] [OSTu] f [ej] H [GOTu] h [%HW] l [ILtY] Z [Wx] c [CItY] v [*V] [OTuV] v [CW] c [OTux] Z [*LT] l [OTuZ] L [jW] H [fOTu] S [6e] [OTu] S [ef] D [OSTu] d [%DW] H [IltY] Z [VW] v [CItY] x [*Tx] l Z z [8Lt] H f D [*ST] - o O I o [8s] [8i] Y y Y [8y] r t 8 w [otY] O [8I] o [5d] [5i] Y y Y [5y] t y 5 9 [orw] O [5I] o [4D] [4O] o i o [4i] y Y 4 8 [iqW] Y [4i] O [5o] 5 9 8 5 w - 5 h g D d [8D] d [stwY] a s D [htwY] D [ls] h [8D] [sw] [gtY] D [8d] s [5d] s [9arw] O a d [9grw] d [ak] g [5d] [9a] [Drw] d [5s] a [4Oqs] [qtW] Y O Y [qtW] Y [4Dlqs] [qtW] Y O Y [qtW] Y [5adhkw] q t y w o - - t t t t [4t] [iOqsW] [8s] s [qsW] s [4gHl] 8 7 8 [%t] t [4t] t [8t] [(8osY] [5s] s [(8s] s [8Dhl] w Q w [(t] t [8t] t [5y] [adorw] [9d] d [drw] d [5hkz] w W w [qy] [(y] [9y] y [8Y] [(8Dos] [5DZ] z [(8DZ] z [8Dls] w Q w [5s] s [8s] s [4s] [gHltW] i [stW] [is] [stW] [is] [gHlW] i [DtW] [Di] [DtW] [di] [stW] [di] [%Ds] d [stY] [dO] [DstY] [dO] [stY] [dO] [DstY] O [tY] O [DtYZ] O [cg] [tY] [hkorvwyz] [cg] [hv] [hv] H k l [59Vw] [6ehv] [7cgr] Z [5dwz] [8t] [8t] [8t] [8t] [clmv] - [ghls] - [iost] 8 [8T] t E t [8W] t w t [8q] t 0 q [5w] [8t] 8 [8T] t E t [8W] t w q [8w] E T E [5u] [8t] 8 [8Stw] s P s [8Otw] s o s [8itw] s u i [ow] [st] 8 [8Stw] s P s [8Otw] s [otu] P s S f h J [flmsv] - 4 [DqW] d s [8a] s d [DqW] g h [4H] h g [hqW] H J [8l] z Z [cqW] v V [8C] v [tVY] v C [cw] C [tvY] C c 8 C c [txY] c m [cw] x Z [ntY] Z z [5L] z B [brw] V v [9c] Z z [rwZ] z l [5k] l k [Hrw] J H [9h] H h [grw] D d [8D] d s [atY] s d [Dw] g h [HtY] j J [8k] l L [tYz] Z v [mw] [tY] [4gOs] i [gqsW] H [8cl] H [gqsW] O [4gs] H [clqW] V [8cm] V [clqW] H [8Dhs] o [DhtY] l [vwZ] l [DhtY] o [8Dh] l [tvYZ] m [vw] m [tvYZ] l [5vz] k [rvwz] n [9V] v c [rw] m n [5V] v c [rwZ] z l [9k] l [rwz] k [8ltw] h D d s d [7Dr] h l z Z v [8mt] - [fLS] [fx] [6HLVx] [OTu] [efHx] [OTu] [%CGlWZ] [CGlZ] [ItY] [CGlZ] W [fx] [DItYZ] [*HLVx] [OTu] [fHWx] [OTu] [*CGHT] [CGH] [OTu] [CGH] W [fx] [DOTuZ] [8HltV] [bjOtY] [HVW] [fOtxY] [*fLST] [fOTux] [6eHV] [LOTux] [%lmW] [HIltVY] [CGjW] [fHItxY] [DGZ] % [OtY] - [6HLVx] [OTu] [efHx] [OTu] [%CGlWZ] [CGlZ] [ItY] [CGlZ] W [fx] [DItYZ] [8kntZ] [LOt] [%knWZ] [bjOt] [*HLTVx] [Ou] [LST] [LOSu] [eHLVx] [bfjpS] [HV] [fpSx] [HlVW] [bDjOs] [HV] [fOsx] [LST] - [Lx] - [*fLS] [HW] [hw] [GQ] [0f] [6S] [fHLOTu] [eh] H [fOTu] S [%sW] [DHIltY] [fW] G [DItY] s [*S] [fHLOTu] [hW] H [fOTu] S [*fT] [HLOTux] [lW] L [HOTu] f [8Ht] Z [HlOtVY] v [CW] c [OtxY] Z [*Tx] c [CHLOTu] v [eV] [OTuV] x [%WZ] z [HIltYZ] L [lW] L [IltY] j [%HW] h H Z [%V] - [6e] [OSTu] d D [ef] g G [jOTu] H h [%HW] j J [IktY] l L [Wx] Z z [ILtY] z Z [*C] c x [OTuZ] x c [CW] v V [bOTu] V v [*TV] b B [nOTu] m W c [COTu] [6e] V [OTuV] [be] V C x [OTuZ] L k j [%HW] [IltY] L z [WZ] x c [CItY] v V [*T] V x Z L Z [8tx] V - V [*T] - *]==],
+	},
+	{
+		id = "golden",
+		cat = "TikTok",
+		name = "Golden",
+		by = "KPop Demon Hunters",
+		step = 0.22,
+		tokens = [==[[qtd] d f f f g f d s [wtd] d f f f g f d s [wyd] d f [of] f g f d s [eud] d f p f f g f u d s [qd] d f f f [qg] f d s [8d] d f 8 f f [8g] f [8d] s [wd] d f w f f [wg] f [wd] s [ed] d f e q [qs] d f [qf] [qs] d f [8f] 8 h 8 8 s s [wd] w h w w a a [ea] p e [ek] j e l q [qs] d f [qf] [qs] d f [8f] 8 h 8 8 s s [wd] w k w w j k [ek] j [ek] k e j j [eh] z q z q z q h [qh] z 8 z 8 z 8 [8l] [wz] z w z [wz] z w z [ex] e e h [eh] z q z q z q h [qh] z 8 z 8 x 8 [8h] [wz] z w z [wz] l w k [ek] j e h j [ej] j [ej] [48p] s g f [80o] s j h [5a] d [5h] g g 6 f 6 a [4p] [4s] [4g] [4f] [8o] [8s] [8j] [8h] [5a] [5d] [5h] 5 [5h] 5 [5f] f j [4j] [4j] [4j] f [4f] h [5h] [5o] [5g] h h [5h] g g [8g] f 8 [8g] h h [8h] g g [6g] f 6 [6d] f 6 s [4j] [4j] [4l] k [4j] h [5h] [5o] [5g] h h [5h] g g [8g] f 8 [8g] h h [8h] g g [6g] f 6 [6d] f 6 s [4p] [4s] [4g] [4f] [5o] [5a] [5j] [5h] [8s] [8f] [7z] [7k] l 6 6 a [4p] [4s] [4g] [4f] [8o] [8s] [8j] [8h] [5a] [5d] [5z] [5k] l 6 6 j 6 6 6 s s [6wz] l k k k k [5w] j h f f j [58] f f f f [4q] s s [6wz] l k k k k [5w] j h f f j [58j] f h h f d f [4q] [qp] s [tg] f [wo] a [yj] h [0f] h [rz] k l q q a [ep] s [eg] f [0o] s [0j] h [qf] d [tf] h h w [5l] k j [4j] [4j] [4j] f [4f] h [5h] [5o] [5h] h h [5h] g g [8g] f 8 [8g] h h [8h] g g [6g] f 6 [6d] f 6 s [4j] [4j] [4l] k [4j] h [5h] [5o] [5g] h h [5h] g g [8g] f 8 [8g] h h [8h] g g [6g] f 6 [6d] f 6 s [4p] [4s] [4g] [4f] [5o] [5a] [5j] [5h] [8s] [8f] [7d] [7a] s 6 [6p] 6 [6a] [4p] [4s] [4g] [4f] [5o] [5s] [5j] [5h] [8s] [8f] [7d] [7a] s 6 [6p] [6h] h 6 d [4d] d d [4d] d d [4d] f 4 s [5d] d d [5d] d d [5d] g 5 f [8d] d d [8d] d d [7d] f 7 s [6d] d d [6d] d d 6 s [6d] s [4p] [4s] [4g] [4f] [5o] [5s] [5j] [5h] [8s] [8f] [7d] [7a] [es] [qd] d f f f g f d s [8d] d f f f g f d s [wd] d f [of] f g f y d s [ed] d f p f f g f u d s [qd] d f t f f [qg] f [td] s [wd] d f t f f [wg] f [td] s [wd] d f y f f [wg] f [yd] s 6]==],
+	},
+	{
+		id = "soda-pop",
+		cat = "TikTok",
+		name = "Soda Pop",
+		by = "Saja Boys · KPop Demon Hunters",
+		step = 0.25,
+		tokens = [==[[st] d t f o h t d s [swy] [dw] [fw] [qt] j q [0r] [sto] d t f o h [dt] s [swy] [dw] [fw] [qt] d q s [o0] [sto] [lt] l [ko] J J t [wy] w l [lw] [kqt] J q j [hq] [sto] [lt] l [ko] J J t [gw] [GW] [he] [HE] [jr] [Jt] [lt] [st] t P [st] P [st] P t s P [sw] w s [Pw] [Dq] P q [s0] 8 P [s8] P [s8] P 8 s o w P w s [Pw] [Dq] P q [s0] 8 s s [s8] s s [s8] f 8 a a [aw] a [aw] a [pw] q s q d [f0] 8 [os] [d8] f 8 [os] 8 s l w j w h [jw] h [gqt] f [d8w] d d [d8] d f [d8w] s s 8 s [dwy] d d w d [dw] f [dt] s s q s 0 [sw] d d d [d8] [od] [dw] d d [d8] d f [sy] d [sw] d [dw] [dqt] d d [dq] d f 0 [os8] [f8w] f [f8] f 8 s s [dwy] s w p [sw] [qt] q p [dq] [d8w] [f8] f [f8w] 8 s d s a s h g q t i p f s f s s [fe] d s [dwo] h g q t i p f s [sf] s s [le] k j [jwo] h f g h q g t f [fw] q [dt] [sw] h e g 0 [of] [pfe] w [d9] [sw] [gp] q i q f [qi] q [id] f f f s s s [f8t] h [f8] d [st] 8 p 8 [fwo] h w f [dw] [si] q p 0 [8t] [f8] f [st] [us] 8 d 8 [ofw] f [fw] [us] [sw] s q 0 [f8t] h [f8] d [st] 8 p 8 [fwo] h w f [dw] [si] q p [0u] [8t] [f8t] f [os8] s [8t] d 8 [fw] [fw] f [ys] [sw] [us] [8t] [s8] [lwu] l [kwt] J [Jt] [wu] w [wy] l [lw] [kq] J [qt] j [h0] [s8t] [lwu] l [kwt] J [Jw] [wu] [fw] f [fr] s [sw] [sq] [qet] 0 8 [s0] d [Dq] g [hw] g h w h h [HW] H H [Ht] g h w l h h h [ht8] f h u [hi] [fo] h [so] h h [gi] [gY] g [gT] [hE] l i [fo] [fT] f [f8t] f [fu] [fi] [fo] f [fo] f [gO] g [gs] g [go] [fw] [of] [of] [f8] [f8t] f f [hw] f f f f [gi] [SY] [gT] E f s f [f8t] w [dw] w t w [de] [de] [se] d e f e [sq] [sq] e [pe] e t [se] [dw] [dw] [sw] d w h t [ge] [f8t] w [dw] w t [sw] [he] [fe] [fe] [de] [dt] [se] [hq] [fe] [fe] [de] [dt] [se] [hq] [fe] [he] [fe] [dt] [se] [h8t] [fw] [dw] [fw] t w [u8t] w o [sw] s f [sw] [dt] [OH*] [gW] [HW] [gW] [HT] * W O W [EP] [TSW] W [YD] [SW] [g*] H [g*] D [S*] * P * [gW] H W [ig] [DW] [TS] W P O * [Og*] g [iS*] S * D * [SgW] g [gW] S [kW] [JSQ] H Q G [gq] D [g*] H [g*] D [S*] P [O*] P * [gW] H W g [DW] [HQS] J Q H [Jq] H * [Og*] g [iS*] S * D * [OgW] [gW] g [SW] [OS] [iS] [*T] W [WY] g [DW] [SQ] E P [Oq] [*T] [OgW] g [iS] [OS] T D W [gW] g g Y [SW] [S*] [OSq]]==],
+	},
+	{
+		id = "takedown",
+		cat = "TikTok",
+		name = "Takedown",
+		by = "KPop Demon Hunters",
+		step = 0.25,
+		tokens = [==[[!*O] - [TW] - [OT] - [TW] - [eO] I [eu] [QY] [TW] - G G [!*GO] - [GTW] G [GOT] - [TW] - [eO] I [eOu] O [rY] [OTW] - S - [!*] O [!S] [%OW] S S [*S] a [SW] - [6e] a S S [%SW] S S [7a] [*S] 7 [!*] G [!f] [%fW] f f * [fW] f f [6De] - S [%aW] S - S * [!*f] f [!G] [%fW] f [*f] [GW] - [6ef] f G [%fW] f [fT] [*G] 7 [!*] G [!f] [%fW] f [*G] [fW] f [6eG] D D [%SW] D T [*D] [7D] [!*fS] f [!S] [%SW] H * [0De] [DW] [6efS] D S [%SW] - [6e] [%DW] [(@D] [!*fS] f [!S] [%SW] H * [0De] [DW] [6efS] D S [%SW] - [6e] [%fHW] [(@H] [!*fj] j [!H] [%HW] G [*G] [0ef] [fW] [6efH] H G [%GW] f [6ef] [%SW] [(@S] [!*fS] - ! [%W] [OS] * [0e] - [aI] O a O [aI] O a O [6pSu] - [6Ou] - [0eT] - - [7afI] D [7S] a [OQrY] I u I [!*Ou] - [Ou] [!*Ou] - [TuW] - [Tu] I [%OrY] - [OrY] [%OrY] - [rWY] O [aI] O [6pSu] - [6Ou] - [0eT] 6 [0e] - [7afI] D [7S] a [OQrY] [7I] [Qru] I [!*Ou] - [Ou] [!*Ou] - [TuW] * [TuW] I [%OrY] - [OrY] [%OrY] - [HrWY] % [(GW] - [OY] [OY] - [OY] - [OSY] [IY] [IY] [IY] [!OST] - [HO] * [LSTW] - [%HO] - [jp] % [(7jp] [%GI] [(7HI] I - [%OY] - [!OST] - [HO] * [LSTW] - [%HO] - [jp] % [(7jp] [%ak] [(7HOS] [OS] - [%DGO] [DGO] - [!OST] - [HO] * [LSTW] - [%HO] - [jp] % [(7jp] [%GI] [(7HI] I - [%OY] - [!OST] - [HO] * [LSTW] - [%HO] - [jp] % [(7jp] [%ak] [(7HO] - % - !]==],
+	},
+	{
+		id = "my-ordinary-life",
+		cat = "TikTok",
+		name = "My Ordinary Life",
+		by = "The Living Tombstone",
+		step = 0.28,
+		tokens = [==[g h j J k l z - f g h H j k l - z x c z k l z k l k l z x - g h j J k l z - f g h H j k l - z x c z k l z k l k l z x z l j g h j J k l z - f g h H j k l - z x c z k l z k l k l k l - g h j J k l z - f g h H j k l - z x c z k l z k l k l z x z l j g h j J k l z - f g h H j k l - z x c z k l z k l k l k l]==],
+	},
+	{
+		id = "kokoronashi",
+		cat = "TikTok",
+		name = "Kokoronashi",
+		by = "Majeshi",
+		step = 0.35,
+		tokens = [==[y p u y T y e y u I u y T y y p u y T y e y u I o I u y y d S p y u y u I u y I [ro] [IE] u y e y p y u y y I y o I u y e u y e u I e u y e p u I e u y e d S p e u y e u I e u y e u I e u y e p u I e u y e d S p e u y]==],
+	},
+	{
+		id = "someone-like-you",
+		cat = "TikTok",
+		name = "Someone Like You",
+		by = "Adele",
+		step = 0.2,
+		tokens = [==[[8wt] u o u t u o u t u o u t u o u [7wr] u o u r u o u r u o u r u o u [60e] u p u e u p u e u p u e u p u [48t] i p i t i p i t i p i [sh] i p i 8 w [tof] w t w t w 8 w t w [tod] [ws] t w 7 w r w [rah] [wh] r [wof] 7 w r w [rod] [ws] r w 6 0 e 0 [esh] 0 [eh] [0sf] 6 0 e 0 [epd] [0s] e 0 4 8 q 8 [qsh] [8h] q [8of] 4 8 q [8id] q 8 q [us] 8 w t [wsh] t w t [wof] 8 w t w [tod] [ws] t w [7aj] w r w [rof] w r w [7os] w r w r [wd] r [ws] [6up] 0 [ep] [0us] e 0 e 0 6 0 e 0 e [0p] [ep] [0p] [4pd] [8s] [qd] 8 q 8 [qsf] 8 4 8 q 8 q 8 [qsh] - 8 w t w [tof] w t w 8 w t [wsj] t [wh] [th] [wdh] 7 w r [wh] g [rf] w r w 7 w r w [rad] [wf] r w [6up] 0 [ep] [0us] e 0 e [0p] 6 0 e 0 e [0o] [ep] 0 [4pd] [8s] [qd] 8 q [8d] [qs] [8d] 4 8 [qpf] 8 q 8 q s [5ad] [9f] [wf] [ef] r [od] d s [6pd] w [ed] [ts] [od] s s s 4 q [ed] [ts] [id] s d 8 4 [qs] [ed] [ts] [od] s [qs] s [5ad] [9f] [wf] [ef] [rf] y o d [6pd] [ws] [ed] [ts] [od] s d f [4ip] 8 q e t s [pd] s [4ad] w e r [of] - - [4tp] q e t p - 8 - - 8 [8sfl] [0sl] [wsl] t [sl] 8 [adk] 5 9 w r [yadk] [ak] w [sfl] 6 [0sfj] e t e 0 6 0 [4sgj] 8 q e [sj] q [dk] - [8sfl] [8h] 0 [wsfh] t [sfl] 8 [adk] 5 9 w r y [sl] w - [6psfj] 0 e t e 0 6 0 [4sgjl] 8 q e [fx] q [fx] - [8fhx] 8 [0fx] w t [hv] 8 [fhx] 5 [9dhz] w r [ygc] x [whz] l [6fjx] 0 [efx] t e [0fx] 6 [0z] l [4gj] 8 q e [fl] [fl] q [fl] [8sfl] w t [wh] [usfh] - w h [5adj] [9h] w [rh] [yj] - w j 6 [0sj] e t e 0 6 0 [4sj] 8 q e [sl] l q l [8sfl] w t [wh] [ufh] - w h [5ah] [9g] w [rf] [yaf] - w s 6 [0ps] e t - - 0 - [4pf] 8 q e t - - q - - [sh] - - 8 w [tof] w t w t w 8 w t w [tod] [ws] t w 7 w r w [rah] [wh] r [wof] 7 w r w [rod] [ws] r w 6 0 e 0 [esh] 0 [eh] [0sf] 6 0 e 0 [epd] [0s] e 0 4 8 q 8 [qsh] [8h] q [8of] 4 8 q [8id] q 8 q [us] 8 w t [wsh] t w t [wof] 8 w t w [tod] [ws] t w [7aj] w r w [rof] w r w [7os] w r w r [wd] r [ws] [6up] 0 [ep] [0us] e 0 e 0 6 0 e 0 e [0p] [ep] [0p] [4pd] [8s] [qd] 8 q [8d] [qs] [8d] 4 8 [qpf] 8 q 8 q s [5ad] [9f] [wf] [ef] r [od] d s [6pd] w [ed] [ts] [od] s s s 4 q [ed] [ts] [id] s d 8 4 [qs] [ed] [ts] [od] s [qs] s [5ad] [9f] [wf] [ef] [rf] y o d [6pd] [ws] [ed] [ts] [od] s d f [4ip] 8 q e t s [pd] s [4ad] w e r [of] - - [4tp] q e t p - 8 - 4 q e y a - - 8 [8sfl] [0sl] [wsl] t [sl] 8 [adk] 5 9 w r [yadk] [ak] w [sfl] 6 [0sfj] e t e 0 6 0 [4sgj] 8 q e [sj] q [dk] - [8sfl] [8h] 0 [wsfh] t [sfl] 8 [adk] 5 9 w r y [sl] w - [6psfj] 0 e t e 0 6 0 [4sgjl] 8 q e [fx] q [fx] - [8fhx] 8 [0fx] w t [hv] 8 [fhx] 5 [9dhz] w r [ygc] x [whz] l [6fjx] 0 [efx] t e [0fx] 6 [0z] l [4gj] 8 q e [fl] [fl] q [fl] [8sfl] w t [wh] [usfh] - w h [5adj] [9h] w [9h] [rd] - 9 d 6 [0ps] e t e 0 6 0 [4pf] 8 q e q 8 4 8 [9os] [9s] w [rh] [yof] w d - [9os] [ws] r [wh] [yof] - w f [3pg] [0f] e [tf] [upf] e f - [0pg] r f t f e [upf] - e - [4os] [qs] e [th] [of] d s e q e t e [of] f t - [9of] e y e [id] e y e [0od] t u t [of] t u t [qps] e t e i p s p [qo] a d a o a d a [8wtus] l l l - l - [dk] [7wr] - - k k - [fl] [60e] [sj] - - [48qsj] - - [sj] - [dk] - [8wtfl] h - h - [fl] - [dk] [7wr] - - [fl] - - [60esj] - - [48qgjl] - - [qfx] - x - [8hx] - [whx] - [tu] [hv] w [hx] 5 z 9 - [ryhc] x [wz] l [6lx] - [0x] - [et] [lx] 0 z l [4gj] - 8 - [etjl] l q l [8fl] - w h [ryfh] - w h [7dj] h w h [ry] [dj] w h [6sj] - 0 - [et] - [0h] [pg] 4 - 8 - [et] - - 8 [8sfl] [0sl] [wsl] t [sl] 8 [adk] 5 9 w r [yadk] [ak] w [sfl] 6 [0sfj] e t e 0 6 0 [4sgj] 8 q e [sj] q [dk] - [8sfl] [8h] 0 [wsfh] t [sfl] 8 [adk] 5 9 w r y [sl] w - [6psfj] 0 e t e 0 6 0 [4sgjl] 8 q e [fx] q [fx] - [8fhx] 8 [0fx] w t [hv] 8 [fhx] 5 [9dhz] w r [ygc] x [whz] l [6fjx] 0 [efx] t e [0fx] 6 [0z] l [4gj] 8 q e [fl] [fl] q [fl] [8sfl] w t [wh] [usfh] - w h [5adj] [9h] w [rh] [yj] - w j 6 [0sj] e t e 0 6 0 [4sj] 8 q e [sl] l q l [8sfl] w t [wh] [ufh] - w h [5ah] [9g] w [rf] [yaf] - w s 6 [0ps] e t - - 0 - [4pf] 8 q e [tpf] d [ps] - [4ps] e t e q e t e q r y r q r y r q t u t q t u t q e i e q e i e q e i e q e i e [8w]]==],
+	},
+}
+
+local CATEGORIES = { "Interstellar", "Classics", "TikTok" }
+local CATEGORY_BLURB = {
+    Interstellar = "Hans Zimmer · Interstellar",
+    Classics = "Classical & film piano",
+    TikTok = "TikTok / viral hits",
+}
+local CATEGORY_ICON = {
+    Interstellar = "music_note",
+    Classics = "library_music",
+    TikTok = "playlist_play",
+}
+
+local BY_CAT = {}
+for _, song in ipairs(SONGS) do
+    BY_CAT[song.cat] = BY_CAT[song.cat] or {}
+    table.insert(BY_CAT[song.cat], song)
+end
+
+local function count_slots(song)
+    if song._slots then return song._slots end
+    local n = 0
+    for _ in string.gmatch(song.tokens, "%S+") do
+        n = n + 1
+    end
+    song._slots = n
+    return n
+end
+for _, song in ipairs(SONGS) do
+    count_slots(song)
+end
+
+local function fmt_time(seconds)
+    seconds = math.max(0, math.floor(seconds + 0.5))
+    return string.format("%d:%02d", math.floor(seconds / 60), seconds % 60)
+end
+
+local function parse_song(song)
+    if song._events then return song._events end
+    local events = {}
+    local slot = 0
+    for token in string.gmatch(song.tokens, "%S+") do
+        if token ~= "-" then
+            local inner = token
+            if string.sub(token, 1, 1) == "[" then
+                inner = string.sub(token, 2, -2)
+            end
+            local notes, seen = {}, {}
+            for i = 1, #inner do
+                local n = KEY_NOTE[string.sub(inner, i, i)]
+                if n and not seen[n] then
+                    seen[n] = true
+                    notes[#notes + 1] = n
+                end
+            end
+            if #notes > 0 then
+                events[#events + 1] = { slot = slot, notes = notes }
+            end
+        end
+        slot = slot + 1
+    end
+    song._events = events
+    return events
+end
+
+-- ============================================================
+-- Piano game glue
+-- ============================================================
+local function find_env()
+    local connector = workspace:FindFirstChild("GlobalPianoConnector")
+    if not connector then return nil end
+    local conns = getconnections(connector.OnClientEvent)
+    for _, conn in ipairs(conns) do
+        if conn.Function then
+            local ok, env = pcall(getfenv, conn.Function)
+            if ok and type(env) == "table" and type(env.PlayNoteClient) == "function" then
+                return env
+            end
+        end
+    end
+    return nil
+end
+
+-- ============================================================
+-- Playback state
+-- ============================================================
+local state = {
+    song = nil,
+    events = nil,
+    env = nil,
+    idx = 1,
+    pos = 0,
+    pending = {},
+    playing = false,
+    paused = false,
+    finishing = false,
+    tempo = 1.0,
+    transpose = 0,
+    autonext = true,
+    loop = false,
+    lastTick = os.clock(),
+    stopped = false,
+}
+
+local sent_times = {}
+local RATE_LIMIT = 38       -- max notes per rolling window
+local RATE_WINDOW = 1.05    -- seconds
+
+local function prune_times(now)
+    while sent_times[1] and now - sent_times[1] > RATE_WINDOW do
+        table.remove(sent_times, 1)
+    end
+end
+
+local Luna
+local now_para
+local notify
+local unload
+local api = {}
+
+local function set_now(title, text)
+    if not now_para then return end
+    pcall(function()
+        now_para:Set({ Title = title, Text = text })
+    end)
+end
+
+local function song_duration(song)
+    return count_slots(song) * song.step / math.max(state.tempo, 0.01)
+end
+
+local function start_song(song, silent)
+    if state.stopped or not song then return end
+    local env = find_env()
+    if not env then
+        if notify then notify("Piano not loaded", "Open Piano Keyboard and sit at a piano first.", 5) end
+        return
+    end
+    if not env.PlayingEnabled then
+        if notify then notify("Take a seat first", "Sit on a piano bench so the keyboard opens, then pick a song.", 6) end
+        set_now("Not seated", "Sit on a piano bench, then pick the song again.")
+        return
+    end
+    local events = parse_song(song)
+    state.song = song
+    state.events = events
+    state.env = env
+    state.idx = 1
+    state.pos = 0
+    state.pending = {}
+    state.playing = true
+    state.paused = false
+    state.finishing = false
+    state.lastTick = os.clock()
+    state.finishing = false
+    state.finish_token = (state.finish_token or 0) + 1
+    set_now("Now Playing", song.name .. " — " .. song.by .. "\n" .. fmt_time(song_duration(song)) .. " at " .. string.format("%d%%", math.floor(state.tempo * 100 + 0.5)) .. " tempo")
+    if notify and not silent then
+        notify("Now Playing", song.name .. " — " .. song.by, 4)
+    end
+end
+
+local function step_song(dir, silent)
+    if state.stopped then return end
+    local current = state.song
+    local list = current and BY_CAT[current.cat] or SONGS
+    local idx = 1
+    if current then
+        for i, s in ipairs(list) do
+            if s == current then idx = i break end
+        end
+    end
+    local next_idx = ((idx - 1 + dir) % #list) + 1
+    local next_song = list[next_idx]
+    if notify and not silent then
+        notify(dir > 0 and "Next song" or "Previous song", next_song.name, 3)
+    end
+    start_song(next_song, silent)
+end
+
+local function stop_playback(silent)
+    state.playing = false
+    state.paused = false
+    state.finishing = false
+    state.finish_token = (state.finish_token or 0) + 1
+    state.pos = 0
+    state.idx = 1
+    state.pending = {}
+    if state.song then
+        set_now("Stopped", state.song.name .. " — " .. state.song.by)
+    else
+        set_now("Nothing playing", "Pick a song from one of the tabs to start.")
+    end
+    if notify and not silent then
+        notify("Stopped", "Playback stopped.", 2.5)
+    end
+end
+
+local function toggle_pause()
+    if state.stopped then return end
+    if not state.song then
+        if notify then notify("Nothing playing", "Pick a song from one of the tabs first.", 3) end
+        return
+    end
+    if not state.playing then
+        start_song(state.song)
+        return
+    end
+    state.paused = not state.paused
+    if state.paused then
+        set_now("Paused", state.song.name .. " — " .. state.song.by .. "\nPress Resume (RightShift) to continue.")
+    else
+        local env = find_env()
+        if env and env.PlayingEnabled then
+            state.env = env
+            state.paused = false
+            state.lastTick = os.clock()
+            set_now("Now Playing", state.song.name .. " — " .. state.song.by)
+        else
+            if notify then notify("Still not seated", "Sit on a piano bench first, then press Resume again.", 4) end
+        end
+    end
+end
+
+-- ============================================================
+-- Playback loop
+-- ============================================================
+task.spawn(function()
+    while not state.stopped do
+        local now = os.clock()
+
+        if state.playing and not state.paused and state.song then
+            local dt = now - state.lastTick
+            if dt < 0 then dt = 0 end
+            if dt > 0.35 then dt = 0.35 end
+            local rate = state.tempo / state.song.step
+            state.pos = state.pos + dt * rate
+
+            local events = state.events
+            while state.idx <= #events and events[state.idx].slot <= state.pos do
+                local ev = events[state.idx]
+                state.idx = state.idx + 1
+                for _, n in ipairs(ev.notes) do
+                    local nn = n + state.transpose
+                    if nn >= 1 and nn <= 61 then
+                        state.pending[#state.pending + 1] = nn
+                    end
+                end
+            end
+
+            if #state.pending > 0 then
+                local env = state.env
+                if not env then
+                    env = find_env()
+                    state.env = env
+                end
+                if not env then
+                    state.paused = true
+                    set_now("Paused — piano not found", "The piano UI is not available. Rejoin the game, then Resume.")
+                elseif not env.PlayingEnabled then
+                    state.paused = true
+                    set_now("Paused — not seated", "Sit on a piano bench again, then press Resume (RightShift).")
+                    if notify then notify("Playback paused", "You left the piano. Sit back down, then press Resume.", 5) end
+                else
+                    prune_times(now)
+                    while #state.pending > 0 and #sent_times < RATE_LIMIT do
+                        local n = state.pending[1]
+                        if not env.PlayingEnabled then
+                            break
+                        end
+                        table.remove(state.pending, 1)
+                        table.insert(sent_times, os.clock())
+                        local ok, err = pcall(env.PlayNoteClient, n)
+                        if not ok then
+                            state.paused = true
+                            state.env = nil
+                            set_now("Playback error", tostring(err))
+                            if notify then notify("Playback error", tostring(err), 5) end
+                            break
+                        end
+                    end
+                end
+            end
+
+            if state.playing and state.idx > #events and #state.pending == 0 and not state.finishing then
+                state.playing = false
+                state.finishing = true
+                state.finish_token = (state.finish_token or 0) + 1
+                local token = state.finish_token
+                local finished = state.song
+                set_now("Finished", finished.name .. " — " .. finished.by)
+                task.delay(0.35, function()
+                    if state.stopped or state.playing then return end
+                    if token ~= state.finish_token then return end
+                    if state.loop then
+                        start_song(finished, true)
+                    elseif state.autonext then
+                        step_song(1, true)
+                    end
+                end)
+            end
+        end
+
+        state.lastTick = now
+
+        local delay = 0.05
+        if state.playing and not state.paused and state.song then
+            if #state.pending > 0 then
+                delay = 0.012
+            elseif state.events and state.events[state.idx] then
+                local rate = state.tempo / state.song.step
+                local remaining = (state.events[state.idx].slot - state.pos) / rate
+                delay = math.clamp(remaining, 0.004, 0.05)
+            end
+        end
+        task.wait(delay)
+    end
+end)
+
+-- ============================================================
+-- Luna UI
+-- ============================================================
+genv.ConfirmLuna = true
+do
+    local ok, result = pcall(function()
+        local src = game:HttpGet(LUNA_URL, true)
+        local fn, err = loadstring(src, "Luna")
+        if not fn then error(err) end
+        return fn()
+    end)
+    if not ok or type(result) ~= "table" then
+        warn("[Piano Autoplay] Luna failed to load: " .. tostring(result))
+        genv.__piano_autoplay = nil
+        return
+    end
+    Luna = result
+end
+
+notify = function(title, content, duration)
+    pcall(function()
+        Luna:Notification({ Title = title, Content = content, Icon = "music_note", ImageSource = "Material", Duration = duration or 4 })
+    end)
+end
+
+local Window = Luna:CreateWindow({
+    Name = "Piano Autoplay",
+    Subtitle = "Interstellar · Classics · TikTok",
+    LogoID = "6034323673",
+    LoadingEnabled = false,
+    KeySystem = false,
+})
+
+for _, cat in ipairs(CATEGORIES) do
+    local tab = Window:CreateTab({ Name = cat, Icon = CATEGORY_ICON[cat], ImageSource = "Material" })
+    local section = tab:CreateSection(CATEGORY_BLURB[cat])
+    for _, song in ipairs(BY_CAT[cat]) do
+        section:CreateButton({
+            Name = song.name,
+            Description = song.by .. "  ·  " .. fmt_time(song._slots * song.step),
+            Callback = function()
+                start_song(song)
+            end,
+        })
+    end
+end
+
+local controls = Window:CreateTab({ Name = "Controls", Icon = "settings", ImageSource = "Material" })
+
+local now_section = controls:CreateSection("Now Playing")
+now_para = now_section:CreateParagraph({
+    Title = "Nothing playing",
+    Text = "Pick a song from one of the tabs to start.",
+})
+
+local playback = controls:CreateSection("Playback")
+playback:CreateButton({
+    Name = "Pause / Resume",
+    Description = "Toggle playback  ·  keybind: RightShift",
+    Callback = toggle_pause,
+})
+playback:CreateButton({
+    Name = "Stop",
+    Description = "Stop and reset the current song",
+    Callback = function() stop_playback() end,
+})
+playback:CreateButton({
+    Name = "Previous Song",
+    Description = "Skip back inside the current category",
+    Callback = function() step_song(-1) end,
+})
+playback:CreateButton({
+    Name = "Next Song",
+    Description = "Skip forward inside the current category  ·  keybind: RightControl",
+    Callback = function() step_song(1) end,
+})
+
+local options = controls:CreateSection("Options")
+options:CreateToggle({
+    Name = "Auto-play next",
+    Description = "Continue with the next song when one finishes",
+    CurrentValue = true,
+    Callback = function(v) state.autonext = v end,
+})
+options:CreateToggle({
+    Name = "Loop this song",
+    Description = "Repeat the current song when it ends",
+    CurrentValue = false,
+    Callback = function(v) state.loop = v end,
+})
+options:CreateSlider({
+    Name = "Tempo (%)",
+    Range = { 40, 150 },
+    Increment = 1,
+    CurrentValue = 100,
+    Callback = function(v) state.tempo = v / 100 end,
+})
+options:CreateSlider({
+    Name = "Transpose (semitones)",
+    Range = { -6, 6 },
+    Increment = 1,
+    CurrentValue = 0,
+    Callback = function(v) state.transpose = math.floor(v + 0.5) end,
+})
+
+local binds = controls:CreateSection("Keybinds")
+controls:CreateKeybind({
+    Name = "Pause / Resume",
+    CurrentBind = "RightShift",
+    Callback = function(active)
+        if active then toggle_pause() end
+    end,
+})
+controls:CreateKeybind({
+    Name = "Next Song",
+    CurrentBind = "RightControl",
+    Callback = function(active)
+        if active then step_song(1) end
+    end,
+})
+
+unload = function()
+    if state.stopped then return end
+    state.stopped = true
+    state.playing = false
+    state.paused = false
+    state.pending = {}
+    state.finish_token = (state.finish_token or 0) + 1
+    if genv.__piano_autoplay == api then
+        genv.__piano_autoplay = nil
+    end
+    pcall(function() Luna:Destroy() end)
+end
+
+local unload_section = controls:CreateSection("Unload")
+unload_section:CreateButton({
+    Name = "Unload Menu",
+    Description = "Stop playback, close the window and clean up",
+    Callback = function() unload() end,
+})
+
+-- ============================================================
+-- Public handles (also lets you drive it from code)
+-- ============================================================
+api.stop = unload
+api.state = state
+api.songs = SONGS
+api.play = function(id)
+    for _, song in ipairs(SONGS) do
+        if song.id == id then
+            start_song(song)
+            return true
+        end
+    end
+    return false
+end
+api.toggle_pause = toggle_pause
+api.next_song = function() step_song(1) end
+api.prev_song = function() step_song(-1) end
+api.stop_playback = function() stop_playback() end
+api.set_tempo = function(percent) state.tempo = math.clamp(percent, 40, 150) / 100 end
+api.set_transpose = function(semitones) state.transpose = math.clamp(math.floor(semitones + 0.5), -6, 6) end
+genv.__piano_autoplay = api
+
+set_now("Ready", tostring(#SONGS) .. " songs loaded. Pick one from the tabs — RightShift pauses, RightControl skips.")
