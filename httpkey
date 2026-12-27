@@ -1,5 +1,5 @@
 --[[
-    HTTP Modifier & Universal Key Cracker — v2.6
+    HTTP Modifier & Universal Key Cracker — v4.0
     Made with <3 by yuzu.
 
     Single-file, self-contained Luau script for Roblox executors. Runs
@@ -30,20 +30,38 @@
                -> optional "force 200 OK" on edited responses
                -> Monitor log entry (original + edited, hit list)
 
-    UI
+    UI (v4.0 CARBON/LIME single-window app, flat neo-brutalist skin)
+      Shell            one 980x640 window: left nav rail (Dashboard / HTTP
+                       Monitor / Rules / Source), Auto-Crack switch, session
+                       stats, tip card, Unload button; top bar with page title,
+                       hooks/rules chip and live task status + progress line.
+      Dashboard        LOAD TARGET card (url box, Load & Watch, View Source) +
+                       LIVE CONSOLE card beneath it.
       Load & Watch     fetches the URL found in the Load box, logs it,
                        compiles + runs the target while hooks are live, and
-                       starts the Auto-Crack UI watcher.
-      View Source      fetch the URL and show the raw source.
-      Monitor HTTP     every intercepted request; Modify opens the editor.
-      Modifies (n)     rule list with ON/OFF, Edit, Delete, Reset Builtins.
+                       starts the Auto-Crack watcher. Top-bar task strip shows
+                       QUEUED -> FETCHING -> COMPILING -> RUNNING stages; errors
+                       open a traceback popup instead of failing silently.
+      View Source      integrated Source page with its own loading overlay and
+                       a chunked virtualized read-only viewer (large scripts
+                       stay smooth). Dashboard source host + Copy button.
+      HTTP Monitor     page with status/method pills and EDITED/CHECK/RAW
+                       badges; row Modify opens the embedded editor page.
+      Modify HTTP      embedded editor page: editable response viewer +
+                       captured request data, Find/Replace, Pattern toggle,
+                       Auto-Fix, Save Rule, copy url (same window).
+      Rules            page: summary card (Add Rule, Reset Builtins), rule cards
+                       with pill switches, Edit and Delete (confirm), pipeline
+                       switches for Force 200 / Smart heal / URL spoof.
       Auto-Crack       scans PlayerGui/CoreGui for key boxes and verify
-                       buttons, injects candidate keys, fires up to 7 clicks
+                       buttons, injects candidate keys, fires up to 12 clicks
                        (firesignal, falling back to VirtualInputManager).
+                       Always starts OFF on every execution.
 
-    Execute the file, toggle the main window with F8. Auto-Crack always
-    starts OFF on every execution. Rules and settings persist through
-    writefile("http_modifier_rules.json") when the executor allows it.
+    Execute the file, toggle the main window with F8. The sidebar UNLOAD TOOL
+    button (confirm popup) restores all hooks, disconnects Auto-Crack and removes
+    every window until you execute the script again. Rules and settings persist
+    through writefile("http_modifier_rules.json") when the executor allows it.
 --]]
 
 -- ===========================================================================
@@ -71,6 +89,11 @@ local BUILTIN_SPECS = {
     -- "code"/"error" patterns so the whole reply is replaced verbatim)
     { "B_invalid_key_quantum", '{"code":"INVALID_KEY","error":"Invalid key"}', '{"code":"VALID_KEY"}', "literal" },
     { "B_invalid_key_success", '{"code":"INVALID_KEY","error":"Invalid key"}', '{"code":"success","error":"Valid Key"}', "literal" },
+    -- plan / tier upgrades (reference rule set: free/basic/trial -> full/premium)
+    { "B_tier_free",  '"tier"%s*:%s*"free"',  '"tier":"full"' },
+    { "B_tier_basic", '"tier"%s*:%s*"basic"', '"tier":"full"' },
+    { "B_tier_trial", '"tier"%s*:%s*"trial"', '"tier":"full"' },
+    { "B_plan_free",  '"plan"%s*:%s*"free"',  '"plan":"premium"' },
     { "B_invalid_key",   '{"ok":false,"error":"invalid key"}',          '{"ok":true,"error":""}' },
     { "B_banned",        '"banned"%s*:%s*true',                          '"banned":false' },
     { "B_trialUsed",     '"trialUsed"%s*:%s*true',                       '"trialUsed":false' },
@@ -365,40 +388,50 @@ end
 -- THEME
 -- ===========================================================================
 
--- v2.0 "aurora mint" skin: deep ink-teal gradient windows, mint -> sky accent
--- bar, soft glass panels and pill buttons. Completely different from the old
--- graphite/coral skin and the video's navy/purple tool.
+-- v4.0 "CARBON / LIME" skin: flat charcoal surfaces, hard 1px borders, acid
+-- lime primary + ember orange secondary, single-window app with a left nav
+-- rail (Dashboard / HTTP Monitor / Rules / Source). No gradients, no mint/sky,
+-- no navy/purple — completely different from v3.
 local THEME = {
-    bg = Color3.fromRGB(13, 20, 26),
-    bgTop = Color3.fromRGB(20, 32, 40),
-    bgBottom = Color3.fromRGB(9, 14, 19),
-    panel = Color3.fromRGB(20, 31, 39),
-    panel2 = Color3.fromRGB(29, 44, 54),
-    field = Color3.fromRGB(15, 24, 31),
-    stroke = Color3.fromRGB(42, 62, 74),
-    text = Color3.fromRGB(233, 246, 248),
-    muted = Color3.fromRGB(126, 152, 162),
-    accent = Color3.fromRGB(45, 226, 196),
-    accent2 = Color3.fromRGB(56, 189, 248),
-    purple = Color3.fromRGB(24, 164, 140),
-    purpleDark = Color3.fromRGB(26, 62, 64),
-    blue = Color3.fromRGB(23, 108, 144),
-    green = Color3.fromRGB(30, 132, 98),
-    red = Color3.fromRGB(186, 74, 88),
-    yellow = Color3.fromRGB(244, 203, 110),
-    orange = Color3.fromRGB(232, 146, 92),
-    log = Color3.fromRGB(196, 220, 226),
-    rowEdit = Color3.fromRGB(42, 48, 34),
-    rowWarn = Color3.fromRGB(52, 38, 30),
-    okText = Color3.fromRGB(110, 235, 180),
-    errText = Color3.fromRGB(255, 140, 150),
-    loadText = Color3.fromRGB(130, 215, 255),
-    editText = Color3.fromRGB(245, 205, 110),
+    bg = Color3.fromRGB(11, 11, 13),
+    bgTop = Color3.fromRGB(17, 17, 20),
+    bgBottom = Color3.fromRGB(9, 9, 11),
+    header = Color3.fromRGB(16, 16, 19),
+    sidebar = Color3.fromRGB(14, 14, 17),
+    panel = Color3.fromRGB(21, 21, 25),
+    panel2 = Color3.fromRGB(31, 31, 37),
+    panel3 = Color3.fromRGB(42, 43, 51),
+    field = Color3.fromRGB(10, 10, 12),
+    stroke = Color3.fromRGB(51, 53, 62),
+    strokeSoft = Color3.fromRGB(31, 32, 39),
+    text = Color3.fromRGB(244, 241, 232),
+    muted = Color3.fromRGB(156, 154, 148),
+    dim = Color3.fromRGB(98, 98, 104),
+    accent = Color3.fromRGB(214, 255, 86),
+    accent2 = Color3.fromRGB(255, 143, 72),
+    accentInk = Color3.fromRGB(15, 19, 7),
+    purple = Color3.fromRGB(214, 255, 86),
+    purpleDark = Color3.fromRGB(52, 63, 26),
+    blue = Color3.fromRGB(44, 46, 56),
+    green = Color3.fromRGB(184, 224, 76),
+    red = Color3.fromRGB(232, 76, 88),
+    yellow = Color3.fromRGB(255, 202, 80),
+    orange = Color3.fromRGB(255, 143, 72),
+    log = Color3.fromRGB(212, 210, 202),
+    rowEdit = Color3.fromRGB(30, 38, 18),
+    rowWarn = Color3.fromRGB(46, 30, 21),
+    chip = Color3.fromRGB(27, 28, 34),
+    statusOK = Color3.fromRGB(152, 190, 62),
+    statusWarn = Color3.fromRGB(192, 112, 48),
+    okText = Color3.fromRGB(205, 243, 104),
+    errText = Color3.fromRGB(255, 132, 142),
+    loadText = Color3.fromRGB(255, 180, 118),
+    editText = Color3.fromRGB(255, 214, 122),
 }
 
-local FONT_UI = Enum.Font.SourceSansSemibold
-local FONT_TITLE = Enum.Font.SourceSansBold
-local FONT_BODY = Enum.Font.SourceSans
+local FONT_UI = Enum.Font.GothamMedium
+local FONT_TITLE = Enum.Font.GothamBlack
+local FONT_BODY = Enum.Font.Gotham
 local CREDIT = "Made with <3 by yuzu"
 
 -- ===========================================================================
@@ -412,7 +445,7 @@ if previous and type(previous) == "table" and previous.teardown then
 end
 
 local State = {
-    version = "2.6",
+    version = "4.0",
     start = os.clock(),
     logs = {},
     nextLogId = 0,
@@ -1593,40 +1626,22 @@ local function new_screen(name, pos, size)
 
     local win = Instance.new("Frame")
     win.Name = "Window"
-    win.BackgroundColor3 = THEME.bgTop
+    win.BackgroundColor3 = THEME.bg
     win.BorderSizePixel = 0
     win.Position = pos
     win.Size = size
+    win.ClipsDescendants = true
     win.Parent = sg
 
-    local grad = Instance.new("UIGradient")
-    grad.Rotation = 90
-    grad.Color = ColorSequence.new(THEME.bgTop, THEME.bgBottom)
-    grad.Parent = win
-
     local corner = Instance.new("UICorner")
-    corner.CornerRadius = UDim.new(0, 20)
+    corner.CornerRadius = UDim.new(0, 12)
     corner.Parent = win
 
     local stroke = Instance.new("UIStroke")
     stroke.Color = THEME.stroke
     stroke.Thickness = 1
+    stroke.Transparency = 0.05
     stroke.Parent = win
-
-    -- mint -> sky accent bar along the top edge (v2 signature)
-    local bar = Instance.new("Frame")
-    bar.Name = "AccentBar"
-    bar.BackgroundColor3 = THEME.accent
-    bar.BorderSizePixel = 0
-    bar.Position = UDim2.new(0, 14, 0, 0)
-    bar.Size = UDim2.new(1, -28, 0, 3)
-    bar.Parent = win
-    local bg = Instance.new("UIGradient")
-    bg.Color = ColorSequence.new(THEME.accent, THEME.accent2)
-    bg.Parent = bar
-    local bc = Instance.new("UICorner")
-    bc.CornerRadius = UDim.new(0, 2)
-    bc.Parent = bar
 
     win.InputBegan:Connect(function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
@@ -1707,7 +1722,12 @@ local function button(parent, text, pos, size, color, onclick, opts)
     b.BackgroundColor3 = color
     b.BorderSizePixel = 0
     b.Text = text
-    b.TextColor3 = opts.textColor or THEME.text
+    local textColor = opts.textColor
+    if not textColor then
+        local luma = 0.299 * color.R + 0.587 * color.G + 0.114 * color.B
+        textColor = luma > 0.58 and THEME.accentInk or THEME.text
+    end
+    b.TextColor3 = textColor
     b.Font = FONT_UI
     b.TextSize = opts.textSize or 13
     b.Position = pos
@@ -1717,23 +1737,26 @@ local function button(parent, text, pos, size, color, onclick, opts)
     b.Parent = parent
 
     local c = Instance.new("UICorner")
-    c.CornerRadius = UDim.new(0, math.max(opts.radius or 14, 12))
+    c.CornerRadius = UDim.new(0, math.max(opts.radius or 9, 6))
     c.Parent = b
-    local bgrad = Instance.new("UIGradient")
-    bgrad.Rotation = 90
-    bgrad.Color = ColorSequence.new(color:Lerp(Color3.new(1, 1, 1), 0.10), color:Lerp(Color3.new(0, 0, 0), 0.16))
-    bgrad.Parent = b
+    local bstroke = Instance.new("UIStroke")
+    bstroke.Color = opts.strokeColor or color:Lerp(Color3.new(1, 1, 1), 0.26)
+    bstroke.Thickness = 1
+    bstroke.Transparency = opts.noStroke and 1 or 0.35
+    bstroke.Parent = b
 
     b.MouseEnter:Connect(function()
         local base = b:GetAttribute("BaseColor")
         if typeof(base) == "Color3" then
-            b.BackgroundColor3 = base:Lerp(Color3.new(1, 1, 1), 0.12)
+            b.BackgroundColor3 = base:Lerp(Color3.new(1, 1, 1), 0.11)
+            if not opts.noStroke then bstroke.Color = base:Lerp(Color3.new(1, 1, 1), 0.46) end
         end
     end)
     b.MouseLeave:Connect(function()
         local base = b:GetAttribute("BaseColor")
         if typeof(base) == "Color3" then
             b.BackgroundColor3 = base
+            if not opts.noStroke then bstroke.Color = base:Lerp(Color3.new(1, 1, 1), 0.26) end
         end
     end)
     if onclick then
@@ -1767,22 +1790,919 @@ local function textbox(parent, text, pos, size, placeholder, multiline, font)
     local ts = Instance.new("UIStroke")
     ts.Color = THEME.stroke
     ts.Thickness = 1
+    ts.Transparency = 0.1
     ts.Parent = t
 
-    if multiline then
-        local p = Instance.new("UIPadding")
-        p.PaddingLeft = UDim.new(0, 8)
-        p.PaddingRight = UDim.new(0, 8)
-        p.PaddingTop = UDim.new(0, 6)
-        p.PaddingBottom = UDim.new(0, 6)
-        p.Parent = t
+    local p = Instance.new("UIPadding")
+    p.PaddingLeft = UDim.new(0, 9)
+    p.PaddingRight = UDim.new(0, 9)
+    p.PaddingTop = UDim.new(0, multiline and 6 or 2)
+    p.PaddingBottom = UDim.new(0, multiline and 6 or 2)
+    p.Parent = t
+
+    -- focus highlight (guarded: some lightweight test environments omit Signals)
+    if t.Focused then
+        pcall(function()
+            t.Focused:Connect(function()
+                ts.Color = THEME.accent
+                ts.Transparency = 0.05
+            end)
+        end)
+    end
+    if t.FocusLost then
+        pcall(function()
+            t.FocusLost:Connect(function()
+                ts.Color = THEME.stroke
+                ts.Transparency = 0.1
+            end)
+        end)
     end
     return t
+end
+
+-- ---------------------------------------------------------------------------
+-- UI COMPONENTS (v4.0): flat cards, header chrome, toggle switches, popups and
+-- the chunked text viewer.
+-- ---------------------------------------------------------------------------
+
+local function centered_pos(w, h)
+    return UDim2.new(0.5, -w / 2, 0.5, -h / 2)
+end
+
+local function make_card(parent, pos, size, opts)
+    opts = opts or {}
+    local f = Instance.new("Frame")
+    f.Name = opts.name or "Card"
+    f.BackgroundColor3 = opts.color or THEME.panel
+    f.BorderSizePixel = 0
+    f.Position = pos
+    f.Size = size
+    f.Parent = parent
+
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, opts.radius or 10)
+    corner.Parent = f
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = opts.strokeColor or THEME.stroke
+    stroke.Thickness = 1
+    stroke.Transparency = opts.strokeTransparency or 0.05
+    stroke.Parent = f
+    return f
+end
+
+local function window_header(win, title, opts)
+    opts = opts or {}
+    local height = opts.height or 50
+    local header = Instance.new("Frame")
+    header.Name = "Header"
+    header.BackgroundColor3 = THEME.header
+    header.BackgroundTransparency = 0.06
+    header.BorderSizePixel = 0
+    header.Position = UDim2.new(0, 0, 0, 0)
+    header.Size = UDim2.new(1, 0, 0, height)
+    header.Parent = win
+
+    local line = Instance.new("Frame")
+    line.Name = "HeaderLine"
+    line.BackgroundColor3 = THEME.strokeSoft
+    line.BorderSizePixel = 0
+    line.Position = UDim2.new(0, 0, 1, -1)
+    line.Size = UDim2.new(1, 0, 0, 1)
+    line.Parent = header
+
+    if opts.logo then
+        local logo = Instance.new("Frame")
+        logo.Name = "Logo"
+        logo.BackgroundColor3 = THEME.accent
+        logo.BorderSizePixel = 0
+        logo.Position = UDim2.new(0, 16, 0, math.floor((height - 30) / 2))
+        logo.Size = UDim2.new(0, 30, 0, 30)
+        logo.Parent = header
+        local lc = Instance.new("UICorner")
+        lc.CornerRadius = UDim.new(0, 15)
+        lc.Parent = logo
+        local lg = Instance.new("UIGradient")
+        lg.Rotation = 45
+        lg.Color = ColorSequence.new(THEME.accent, THEME.accent2)
+        lg.Parent = logo
+        local lt = label(logo, "K", UDim2.new(0, 0, 0, 0), UDim2.new(1, 0, 1, 0), THEME.accentInk, FONT_TITLE, 17, Enum.TextXAlignment.Center)
+        lt.ZIndex = 2
+    end
+
+    local left = opts.logo and 58 or 18
+    local titleLbl = label(header, title,
+        UDim2.new(0, left, 0, opts.subtitle and 7 or 0),
+        UDim2.new(1, -(left + 220), 0, opts.subtitle and 22 or height),
+        THEME.text, FONT_TITLE, opts.titleSize or 16)
+    titleLbl.Name = "HeaderTitle"
+    titleLbl.TextYAlignment = Enum.TextYAlignment.Center
+    titleLbl.TextTruncate = Enum.TextTruncate.AtEnd
+
+    if opts.subtitle then
+        local sub = label(header, opts.subtitle, UDim2.new(0, left, 0, 27), UDim2.new(1, -(left + 220), 0, 14), THEME.muted, FONT_BODY, 11)
+        sub.Name = "HeaderSubtitle"
+        sub.TextTruncate = Enum.TextTruncate.AtEnd
+    end
+
+    local closeBtn = button(header, "X", UDim2.new(1, -40, 0, math.floor((height - 26) / 2)), UDim2.new(0, 28, 0, 26), THEME.panel2, opts.on_close or function()
+        local sg = win.Parent
+        if sg then sg.Enabled = false end
+    end, { textSize = 12, radius = 9, textColor = THEME.muted, name = opts.closeName or "HeaderClose" })
+
+    local cursor = 46
+    local api = { header = header, close = closeBtn, height = height, buttons = {} }
+    function api.action(text, width, color, onclick, o)
+        o = o or {}
+        cursor = cursor + width + 6
+        local b = button(header, text, UDim2.new(1, -cursor, 0, math.floor((height - 28) / 2)), UDim2.new(0, width, 0, 28), color, onclick, {
+            textSize = o.textSize or 12,
+            radius = o.radius or 9,
+            textColor = o.textColor or THEME.text,
+            name = o.name,
+        })
+        api.buttons[#api.buttons + 1] = b
+        return b
+    end
+    return api
+end
+
+-- pill toggle switch: on_request(newState) is called after the visual flips so
+-- the caller can persist the setting (call api.set(newState) to sync it).
+local function make_toggle(parent, pos, initialOn, on_request, opts)
+    opts = opts or {}
+    local width = opts.width or 46
+    local height = opts.height or 24
+    local track = Instance.new("TextButton")
+    track.Name = opts.name or "Toggle"
+    track.Text = ""
+    track.AutoButtonColor = false
+    track.BorderSizePixel = 0
+    track.Position = pos
+    track.Size = UDim2.new(0, width, 0, height)
+    track.Parent = parent
+
+    local tc = Instance.new("UICorner")
+    tc.CornerRadius = UDim.new(1, 0)
+    tc.Parent = track
+    local ts = Instance.new("UIStroke")
+    ts.Thickness = 1
+    ts.Transparency = 0.2
+    ts.Parent = track
+
+    local knob = Instance.new("Frame")
+    knob.Name = "Knob"
+    knob.Size = UDim2.new(0, height - 8, 0, height - 8)
+    knob.BorderSizePixel = 0
+    knob.Parent = track
+    local kc = Instance.new("UICorner")
+    kc.CornerRadius = UDim.new(1, 0)
+    kc.Parent = knob
+
+    local state = initialOn and true or false
+    local api = { track = track, knob = knob, value = state }
+
+    local function paint()
+        api.value = state
+        if state then
+            track.BackgroundColor3 = THEME.green
+            ts.Color = THEME.accent
+            knob.BackgroundColor3 = THEME.accent
+            knob.Position = UDim2.new(1, -(height - 8) - 4, 0.5, -(height - 8) / 2)
+        else
+            track.BackgroundColor3 = THEME.panel3
+            ts.Color = THEME.stroke
+            knob.BackgroundColor3 = THEME.muted
+            knob.Position = UDim2.new(0, 4, 0.5, -(height - 8) / 2)
+        end
+    end
+
+    function api.set(on)
+        state = on and true or false
+        paint()
+    end
+
+    track.MouseButton1Click:Connect(function()
+        state = not state
+        paint()
+        if on_request then
+            local ok, err = pcall(on_request, state)
+            if not ok then log("Toggle error: " .. tostring(err), "err") end
+        end
+    end)
+    paint()
+    return api
+end
+
+local function open_confirm_popup(titleText, message, on_confirm)
+    local w, h = 430, 192
+    local sg, win = new_screen("Confirm", centered_pos(w, h), UDim2.new(0, w, 0, h))
+    local function close() pcall(function() sg:Destroy() end) end
+    window_header(win, titleText, { on_close = close, titleSize = 15 })
+    local msg = label(win, message, UDim2.new(0, 18, 0, 64), UDim2.new(1, -36, 0, 62), THEME.log, FONT_BODY, 12)
+    msg.TextWrapped = true
+    msg.TextYAlignment = Enum.TextYAlignment.Top
+    button(win, "Cancel", UDim2.new(1, -210, 1, -46), UDim2.new(0, 90, 0, 30), THEME.panel2, close, { textSize = 12, radius = 9 })
+    button(win, "Confirm", UDim2.new(1, -112, 1, -46), UDim2.new(0, 94, 0, 30), THEME.green, function()
+        local ok, err = pcall(on_confirm)
+        if not ok then log("Confirm error: " .. tostring(err), "err") end
+        close()
+    end, { textSize = 12, radius = 9 })
+    return sg
+end
+
+local function open_loading_popup(titleText, totalChars, on_cancel)
+    local w, h = 390, 148
+    local sg, win = new_screen("Loading", centered_pos(w, h), UDim2.new(0, w, 0, h))
+    local cancelled = false
+    local function close() if sg and sg.Parent then pcall(function() sg:Destroy() end) end end
+    window_header(win, titleText, {
+        on_close = function()
+            cancelled = true
+            if on_cancel then pcall(on_cancel) end
+            close()
+        end,
+        titleSize = 15,
+    })
+
+    local status = label(win, string.format("Preparing... (total %d chars)", totalChars or 0), UDim2.new(0, 16, 0, 60), UDim2.new(1, -32, 0, 20), THEME.log, FONT_BODY, 12)
+    status.Name = "Status"
+
+    local barBg = Instance.new("Frame")
+    barBg.BackgroundColor3 = THEME.field
+    barBg.BorderSizePixel = 0
+    barBg.Position = UDim2.new(0, 16, 0, 92)
+    barBg.Size = UDim2.new(1, -32, 0, 12)
+    barBg.Parent = win
+    local bbc = Instance.new("UICorner")
+    bbc.CornerRadius = UDim.new(0, 5)
+    bbc.Parent = barBg
+    local bbs = Instance.new("UIStroke")
+    bbs.Color = THEME.stroke
+    bbs.Thickness = 1
+    bbs.Transparency = 0.25
+    bbs.Parent = barBg
+
+    local bar = Instance.new("Frame")
+    bar.Name = "Bar"
+    bar.BackgroundColor3 = THEME.accent
+    bar.BorderSizePixel = 0
+    bar.Position = UDim2.new(0, 0, 0, 0)
+    bar.Size = UDim2.new(0, 0, 1, 0)
+    bar.Parent = barBg
+    local bc = Instance.new("UICorner")
+    bc.CornerRadius = UDim.new(0, 5)
+    bc.Parent = bar
+    local bgrad = Instance.new("UIGradient")
+    bgrad.Color = ColorSequence.new(THEME.accent, THEME.accent2)
+    bgrad.Parent = bar
+
+    local hint = label(win, "Press X to cancel loading", UDim2.new(0, 16, 1, -26), UDim2.new(1, -32, 0, 14), THEME.dim, FONT_BODY, 10)
+    hint.Name = "Hint"
+
+    return {
+        gui = sg,
+        setProgress = function(cur, total)
+            if cancelled then return end
+            local pct = (total and total > 0) and math.clamp(cur / total, 0, 1) or 0
+            bar.Size = UDim2.new(pct, 0, 1, 0)
+            status.Text = string.format("Loading... %d / %d chars (%.0f%%)", cur, total or 0, pct * 100)
+        end,
+        setStatus = function(text)
+            if cancelled then return end
+            status.Text = tostring(text or "")
+        end,
+        close = close,
+        isCancelled = function() return cancelled end,
+    }
+end
+
+local function open_error_popup(titleText, errMsg, traceback)
+    local w, h = 620, 420
+    local sg, win = new_screen("Error", centered_pos(w, h), UDim2.new(0, w, 0, h))
+    local hd = window_header(win, titleText, { on_close = function() pcall(function() sg:Destroy() end) end, titleSize = 15 })
+    local copyBtn = hd.action("Copy", 58, THEME.panel2, function()
+        pcall(function() setclipboard(tostring(errMsg or "") .. "\n\n" .. tostring(traceback or "")) end)
+        local old = copyBtn.Text
+        copyBtn.Text = "Copied"
+        task.delay(0.9, function() if copyBtn and copyBtn.Parent then copyBtn.Text = old end end)
+    end)
+
+    local msgLbl = label(win, tostring(errMsg or "Unknown error"), UDim2.new(0, 18, 0, 62), UDim2.new(1, -36, 0, 44), THEME.errText, FONT_UI, 12)
+    msgLbl.TextWrapped = true
+    msgLbl.TextYAlignment = Enum.TextYAlignment.Top
+
+    local scroll = Instance.new("ScrollingFrame")
+    scroll.BackgroundColor3 = THEME.field
+    scroll.BorderSizePixel = 0
+    scroll.Position = UDim2.new(0, 16, 0, 114)
+    scroll.Size = UDim2.new(1, -32, 1, -172)
+    scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+    scroll.ScrollBarThickness = 4
+    scroll.ScrollBarImageColor3 = THEME.stroke
+    scroll.Parent = win
+    local sc = Instance.new("UICorner")
+    sc.CornerRadius = UDim.new(0, 10)
+    sc.Parent = scroll
+    local ss = Instance.new("UIStroke")
+    ss.Color = THEME.stroke
+    ss.Thickness = 1
+    ss.Transparency = 0.15
+    ss.Parent = scroll
+
+    local tb = Instance.new("TextBox")
+    tb.BackgroundTransparency = 1
+    tb.TextColor3 = THEME.log
+    tb.Font = Enum.Font.Code
+    tb.TextSize = 11
+    tb.TextWrapped = true
+    tb.TextEditable = false
+    tb.ClearTextOnFocus = false
+    tb.TextXAlignment = Enum.TextXAlignment.Left
+    tb.TextYAlignment = Enum.TextYAlignment.Top
+    tb.Position = UDim2.new(0, 8, 0, 6)
+    tb.Size = UDim2.new(1, -16, 0, 0)
+    tb.Text = tostring(traceback or "")
+    tb.Parent = scroll
+
+    local function update_h()
+        local lines = 0
+        for _ in (tb.Text .. "\n"):gmatch("(.-)\n") do lines = lines + 1 end
+        local hh = math.max(60, lines * 15 + 18)
+        tb.Size = UDim2.new(1, -16, 0, hh)
+        scroll.CanvasSize = UDim2.new(0, 0, 0, hh + 14)
+    end
+    task.defer(update_h)
+
+    button(win, "Close", UDim2.new(1, -112, 1, -46), UDim2.new(0, 94, 0, 30), THEME.red, function()
+        pcall(function() sg:Destroy() end)
+    end, { textSize = 12, radius = 9 })
+    return sg
+end
+
+-- Chunked / virtualized text viewer (adapted from the reference script):
+-- splits large bodies into 2k chunks, measures them, and recycles a small
+-- pool of TextBoxes while scrolling so multi-MB sources stay smooth.
+local MAX_VIEW_CHUNK = 2000
+local VIEW_SPLIT_STEP = 16000
+local VIEW_SPLIT_YIELD = 0.01
+
+local function exact_text_height(text, widthPx, textSize, font)
+    text = tostring(text or "")
+    if text == "" then return math.ceil((textSize or 11) * 1.5) + 4 end
+    widthPx = math.max(40, widthPx or 300)
+    textSize = textSize or 11
+    font = font or Enum.Font.Code
+
+    local ok, bounds = pcall(function()
+        local params = Instance.new("GetTextBoundsParams")
+        params.Text = text
+        params.Width = widthPx
+        params.Font = font
+        params.Size = textSize
+        local ts = game:GetService("TextService")
+        return ts:GetTextBoundsAsync(params)
+    end)
+    if ok and type(bounds) == "table" and bounds.Y and bounds.Y > 0 then
+        return math.ceil(bounds.Y) + 6
+    end
+
+    local charW = math.max(5, textSize * 0.62)
+    local maxChars = math.max(8, math.floor(widthPx / charW))
+    local totalLines = 0
+    for line in (text .. "\n"):gmatch("(.-)\n") do
+        if #line == 0 then
+            totalLines = totalLines + 1
+        else
+            totalLines = totalLines + math.ceil(#line / maxChars)
+        end
+    end
+    return totalLines * math.ceil(textSize * 1.45) + 6
+end
+
+local function safe_abs_size(obj, fallbackX, fallbackY)
+    local ok, s = pcall(function() return obj.AbsoluteSize end)
+    if ok and s and s.X and s.Y and s.X > 0 and s.Y > 0 then return s end
+    return Vector2.new(fallbackX or 600, fallbackY or 300)
+end
+
+local function safe_abs_pos(obj)
+    local ok, p = pcall(function() return obj.AbsolutePosition end)
+    if ok and p and p.X and p.Y then return p end
+    return Vector2.new(0, 0)
+end
+
+local function create_text_viewer(parentFrame, x, y, w, h, readOnly, initialText, loadingTitle, fixedHeightPx)
+    local rawText = tostring(initialText or "")
+    local CHUNK_LIMIT = MAX_VIEW_CHUNK
+
+    local root = Instance.new("Frame")
+    root.Name = "TextViewer"
+    if fixedHeightPx then
+        root.Size = UDim2.new(1, w, 0, fixedHeightPx)
+    else
+        root.Size = UDim2.new(1, w, 1, h)
+    end
+    root.Position = UDim2.new(0, x, 0, y)
+    root.BackgroundColor3 = THEME.field
+    root.BorderSizePixel = 0
+    root.ClipsDescendants = true
+    root.Parent = parentFrame
+    local rc = Instance.new("UICorner")
+    rc.CornerRadius = UDim.new(0, 10)
+    rc.Parent = root
+    local rs = Instance.new("UIStroke")
+    rs.Color = THEME.stroke
+    rs.Thickness = 1
+    rs.Transparency = 0.15
+    rs.Parent = root
+
+    local viewport = Instance.new("Frame")
+    viewport.Name = "Viewport"
+    viewport.BackgroundTransparency = 1
+    viewport.BorderSizePixel = 0
+    viewport.Size = UDim2.new(1, -16, 1, -12)
+    viewport.Position = UDim2.new(0, 6, 0, 6)
+    viewport.ClipsDescendants = true
+    viewport.Parent = root
+
+    local track = Instance.new("TextButton")
+    track.Name = "ScrollTrack"
+    track.Size = UDim2.new(0, 5, 1, -12)
+    track.Position = UDim2.new(1, -9, 0, 6)
+    track.BackgroundColor3 = THEME.panel3
+    track.BackgroundTransparency = 0.45
+    track.BorderSizePixel = 0
+    track.Text = ""
+    track.AutoButtonColor = false
+    track.ZIndex = 2
+    track.Parent = root
+    local trc = Instance.new("UICorner")
+    trc.CornerRadius = UDim.new(1, 0)
+    trc.Parent = track
+
+    local thumb = Instance.new("TextButton")
+    thumb.Name = "ScrollThumb"
+    thumb.Size = UDim2.new(1, 0, 0, 30)
+    thumb.Position = UDim2.new(0, 0, 0, 0)
+    thumb.BackgroundColor3 = THEME.muted
+    thumb.BorderSizePixel = 0
+    thumb.Text = ""
+    thumb.AutoButtonColor = false
+    thumb.ZIndex = 3
+    thumb.Parent = track
+    local thc = Instance.new("UICorner")
+    thc.CornerRadius = UDim.new(1, 0)
+    thc.Parent = thumb
+
+    local chunks = {}
+    local chunkHeights = {}
+    local chunkTops = {}
+    local totalHeight = 0
+    local loaded = false
+    local cancelToken = { cancelled = false }
+
+    local LINE_FONT = Enum.Font.Code
+    local LINE_SIZE = 11
+    local POOL_SIZE = 12
+    local pool = {}
+    local scrollTop = 0
+    local deferQueued = false
+    local updateView
+
+    local function split_chunks_async(str, limit, token, on_progress)
+        local parts = {}
+        local len = #str
+        local i = 1
+        local lastYield = 0
+        while i <= len do
+            if token.cancelled then return nil end
+            local e = math.min(i + limit - 1, len)
+            if e < len then
+                local sub = str:sub(i, e)
+                local nl = sub:match(".*()\n")
+                if nl and nl > limit * 0.5 then
+                    e = i + nl - 1
+                end
+            end
+            parts[#parts + 1] = str:sub(i, e)
+            i = e + 1
+            if i - lastYield >= VIEW_SPLIT_STEP then
+                lastYield = i
+                if on_progress then pcall(on_progress, i, len) end
+                task.wait(VIEW_SPLIT_YIELD)
+            end
+        end
+        if #parts == 0 then parts[1] = "" end
+        return parts
+    end
+
+    local function avail_width()
+        return math.max(100, safe_abs_size(viewport, 600, 300).X)
+    end
+
+    local function rebuild_tops()
+        chunkTops = {}
+        local acc = 0
+        for i = 1, #chunks do
+            chunkTops[i] = acc
+            acc = acc + (chunkHeights[i] or 20)
+        end
+        totalHeight = acc
+    end
+
+    local function create_pool_slot()
+        local cont = Instance.new("Frame")
+        cont.BackgroundTransparency = 1
+        cont.Size = UDim2.new(1, 0, 0, 20)
+        cont.Position = UDim2.new(0, 0, 0, 0)
+        cont.Visible = false
+        cont.Parent = viewport
+
+        local box = Instance.new("TextBox")
+        box.BackgroundTransparency = 1
+        box.Text = ""
+        box.TextColor3 = THEME.log
+        box.Font = LINE_FONT
+        box.TextSize = LINE_SIZE
+        box.TextWrapped = true
+        box.TextXAlignment = Enum.TextXAlignment.Left
+        box.TextYAlignment = Enum.TextYAlignment.Top
+        box.ClearTextOnFocus = false
+        box.MultiLine = true
+        box.TextEditable = not readOnly
+        box.Size = UDim2.new(1, 0, 1, 0)
+        box.Parent = cont
+
+        local slot = { container = cont, box = box, index = nil }
+        if box.FocusLost then
+            box.FocusLost:Connect(function()
+                if readOnly then return end
+                local idx = slot.index
+                if idx and chunks[idx] ~= box.Text then
+                    chunks[idx] = box.Text
+                    chunkHeights[idx] = exact_text_height(box.Text, avail_width(), LINE_SIZE, LINE_FONT)
+                    rebuild_tops()
+                    updateView()
+                end
+            end)
+        end
+        return slot
+    end
+
+    updateView = function()
+        if not loaded then return end
+        local vpHeight = safe_abs_size(viewport, 600, fixedHeightPx or 260).Y
+        local maxScroll = math.max(0, totalHeight - vpHeight)
+        if scrollTop < 0 then scrollTop = 0 elseif scrollTop > maxScroll then scrollTop = maxScroll end
+
+        local function find_idx_at(yy)
+            local lo, hi = 1, #chunks
+            if hi == 0 then return 1 end
+            while lo < hi do
+                local mid = math.floor((lo + hi + 1) / 2)
+                if (chunkTops[mid] or 0) <= yy then
+                    lo = mid
+                else
+                    hi = mid - 1
+                end
+            end
+            return lo
+        end
+
+        local firstIdx = find_idx_at(math.max(0, scrollTop))
+        local lastIdx = find_idx_at(math.max(0, scrollTop + vpHeight))
+        local visFrom = math.max(1, firstIdx - 1)
+        local visTo = math.min(#chunks, lastIdx + 1)
+
+        local needed = visTo - visFrom + 1
+        while #pool < math.min(POOL_SIZE, needed) do
+            pool[#pool + 1] = create_pool_slot()
+        end
+
+        local used = 0
+        local needRecompute = false
+        for i = visFrom, visTo do
+            used = used + 1
+            if used > #pool then break end
+            local slot = pool[used]
+            local hh = chunkHeights[i] or 20
+            local top = (chunkTops[i] or 0) - scrollTop
+            slot.container.Visible = true
+            slot.container.Position = UDim2.new(0, 0, 0, top)
+            slot.container.Size = UDim2.new(1, 0, 0, hh)
+            slot.index = i
+            if slot.box.Text ~= (chunks[i] or "") then
+                slot.box.Text = chunks[i] or ""
+            end
+            slot.box.TextEditable = not readOnly
+
+            local bounds = slot.box.TextBounds
+            local realH = (bounds and bounds.Y) and math.ceil(bounds.Y) or 0
+            if realH > 0 and math.abs(realH - hh) > 2 then
+                chunkHeights[i] = realH
+                slot.container.Size = UDim2.new(1, 0, 0, realH)
+                needRecompute = true
+            end
+        end
+        for i = used + 1, #pool do
+            pool[i].container.Visible = false
+            pool[i].index = nil
+        end
+
+        if needRecompute then
+            rebuild_tops()
+            if not deferQueued then
+                deferQueued = true
+                task.defer(function()
+                    deferQueued = false
+                    updateView()
+                end)
+            end
+        end
+
+        local trackH = math.max(1, safe_abs_size(track, 5, 260).Y)
+        local thumbH = math.max(24, math.floor(trackH * math.min(1, vpHeight / math.max(1, totalHeight))))
+        thumb.Size = UDim2.new(1, 0, 0, thumbH)
+        local ratio = maxScroll > 0 and (scrollTop / maxScroll) or 0
+        thumb.Position = UDim2.new(0, 0, 0, math.floor(ratio * math.max(0, trackH - thumbH)))
+    end
+
+    local dragging = false
+    local dragStartY = 0
+    local dragStartTop = 0
+
+    thumb.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStartY = input.Position.Y
+            dragStartTop = scrollTop
+        end
+    end)
+    track.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            local relY = input.Position.Y - safe_abs_pos(track).Y
+            local trackH = math.max(1, safe_abs_size(track, 5, 260).Y)
+            local thumbH = thumb.Size and thumb.Size.Y and thumb.Size.Y.Offset or 24
+            local ratio = math.clamp((relY - thumbH / 2) / math.max(1, trackH - thumbH), 0, 1)
+            local vpHeight = safe_abs_size(viewport, 600, fixedHeightPx or 260).Y
+            local maxScroll = math.max(0, totalHeight - vpHeight)
+            scrollTop = ratio * maxScroll
+            dragging = true
+            dragStartY = input.Position.Y
+            dragStartTop = scrollTop
+            updateView()
+        end
+    end)
+
+    pcall(function()
+        UserInputService.InputChanged:Connect(function(input)
+            if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+                local trackH = math.max(1, safe_abs_size(track, 5, 260).Y)
+                local thumbH = thumb.Size and thumb.Size.Y and thumb.Size.Y.Offset or 24
+                local deltaY = input.Position.Y - dragStartY
+                local deltaRatio = deltaY / math.max(1, trackH - thumbH)
+                local vpHeight = safe_abs_size(viewport, 600, fixedHeightPx or 260).Y
+                local maxScroll = math.max(0, totalHeight - vpHeight)
+                scrollTop = math.clamp(dragStartTop + deltaRatio * maxScroll, 0, maxScroll)
+                updateView()
+            end
+        end)
+    end)
+    if UserInputService.InputEnded then
+        pcall(function()
+            UserInputService.InputEnded:Connect(function(input)
+                if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                    dragging = false
+                end
+            end)
+        end)
+    end
+    if viewport.InputChanged then
+        viewport.InputChanged:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseWheel then
+                local vpHeight = safe_abs_size(viewport, 600, fixedHeightPx or 260).Y
+                local maxScroll = math.max(0, totalHeight - vpHeight)
+                scrollTop = math.clamp(scrollTop - (input.Position.Z or 0) * 90, 0, maxScroll)
+                updateView()
+            end
+        end)
+    end
+
+    local function load_async()
+        local waited = 0
+        while safe_abs_size(viewport, 600, 300).X <= 0 and waited < 0.5 do
+            waited = waited + (task.wait() or 0.016)
+        end
+        cancelToken.cancelled = false
+        local ok, err = pcall(function()
+            for _, s in ipairs(pool) do pcall(function() s.container:Destroy() end) end
+            pool = {}
+            scrollTop = 0
+            chunks = {}
+            chunkHeights = {}
+            chunkTops = {}
+            totalHeight = 0
+
+            if rawText == "" then
+                chunks = { "" }
+                chunkHeights = { 20 }
+                rebuild_tops()
+                loaded = true
+                updateView()
+                return
+            end
+
+            local loading = nil
+            if #rawText > 12000 and loadingTitle ~= false then
+                loading = open_loading_popup(loadingTitle or "Loading", #rawText, function()
+                    cancelToken.cancelled = true
+                end)
+            end
+
+            local ok2, err2 = pcall(function()
+                if loading then loading.setStatus("Splitting text...") end
+                local parts = split_chunks_async(rawText, CHUNK_LIMIT, cancelToken, function(cur, total)
+                    if loading then loading.setProgress(cur, total) end
+                end)
+                if cancelToken.cancelled or not parts then error("Canceled by user") end
+
+                if loading then loading.setStatus("Calculating height... (" .. #parts .. " chunks)") end
+                local aw = avail_width()
+                chunks = parts
+                chunkHeights = {}
+                for i, part in ipairs(chunks) do
+                    if cancelToken.cancelled then error("Canceled by user") end
+                    chunkHeights[i] = exact_text_height(part, aw, LINE_SIZE, LINE_FONT)
+                    if i % 5 == 0 then
+                        if loading then loading.setProgress(i, #chunks) end
+                        task.wait(0.01)
+                    end
+                end
+                rebuild_tops()
+                loaded = true
+                updateView()
+                task.wait(0.02)
+                updateView()
+            end)
+
+            if loading then loading.close() end
+            if not ok2 then error(tostring(err2)) end
+        end)
+
+        if not ok then
+            local msg = tostring(err)
+            if msg:find("Canceled") or msg:find("Cancled") then
+                loaded = true
+                log("Loading was canceled", "warn")
+            else
+                log("[Loading Failed] " .. msg, "err")
+                pcall(function() open_error_popup("Loading Failed", msg, "") end)
+            end
+        end
+    end
+
+    task.spawn(load_async)
+
+    if viewport.GetPropertyChangedSignal then
+        pcall(function()
+            viewport:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+                if not loaded then return end
+                task.defer(function()
+                    local aw = avail_width()
+                    for i, part in ipairs(chunks) do
+                        chunkHeights[i] = exact_text_height(part, aw, LINE_SIZE, LINE_FONT)
+                    end
+                    rebuild_tops()
+                    updateView()
+                end)
+            end)
+        end)
+    end
+
+    local function get_text()
+        if not readOnly then
+            for _, s in ipairs(pool) do
+                if s.index and s.box and s.box.Text ~= nil then
+                    chunks[s.index] = s.box.Text
+                end
+            end
+        end
+        return table.concat(chunks, "")
+    end
+
+    local function set_text(newText)
+        rawText = tostring(newText or "")
+        task.spawn(function()
+            loaded = false
+            for _, s in ipairs(pool) do pcall(function() s.container:Destroy() end) end
+            pool = {}
+            scrollTop = 0
+            local parts = split_chunks_async(rawText, CHUNK_LIMIT, { cancelled = false }) or { "" }
+            local aw = avail_width()
+            chunks = parts
+            chunkHeights = {}
+            for i, part in ipairs(chunks) do
+                chunkHeights[i] = exact_text_height(part, aw, LINE_SIZE, LINE_FONT)
+            end
+            rebuild_tops()
+            loaded = true
+            updateView()
+        end)
+    end
+
+    return {
+        scroll = root,
+        setText = set_text,
+        getText = get_text,
+        copyAll = function() pcall(setclipboard, get_text()) end,
+        recompute = function() rebuild_tops() updateView() end,
+        isLoaded = function() return loaded end,
+    }
 end
 
 -- ===========================================================================
 -- UI: MAIN WINDOW LOG / COUNTS / MONITOR / EDITOR / RULES
 -- ===========================================================================
+
+UI.open_error_popup = open_error_popup
+
+local function set_ui_text(obj, value)
+    if obj then pcall(function() obj.Text = value end) end
+end
+
+local PAGE_META = {
+    Dashboard = { "Dashboard", "HTTP hook pipeline, target loader and live console" },
+    Monitor = { "HTTP Monitor", "Every intercepted request and response rewrite" },
+    Rules = { "Rules", "Built-in and custom response rewrites" },
+    Source = { "Source", "Fetched target script" },
+}
+
+local function paint_nav()
+    local active = State.ui.currentPage
+    for key, b in pairs(State.ui.navButtons or {}) do
+        local on = (key == active)
+        set_button_color(b, on and THEME.panel2 or THEME.sidebar)
+        b.TextColor3 = on and THEME.accent or THEME.muted
+        local lbl = b:FindFirstChild("NavLabel")
+        if lbl then lbl.TextColor3 = on and THEME.accent or THEME.muted end
+        local st = nil
+        for _, ch in ipairs(b:GetChildren()) do
+            if ch.ClassName == "UIStroke" then st = ch break end
+        end
+        if st then
+            st.Color = on and THEME.stroke or THEME.sidebar
+            st.Transparency = on and 0.05 or 1
+        end
+        local ind = State.ui.navIndicators and State.ui.navIndicators[key]
+        if ind then ind.Visible = on end
+    end
+end
+
+UI.set_task = function(text, pct, color)
+    local lbl = State.ui and State.ui.taskLabel
+    if not lbl then return end
+    if text and text ~= "" then
+        lbl.Text = tostring(text)
+        lbl.TextColor3 = color or THEME.accent2
+        if State.ui.taskTrack then State.ui.taskTrack.Visible = true end
+        if State.ui.taskFill then
+            local p = math.clamp(tonumber(pct) or 0, 0, 1)
+            State.ui.taskFill.Size = UDim2.new(p, 0, 1, 0)
+        end
+    else
+        lbl.Text = ""
+        if State.ui.taskTrack then State.ui.taskTrack.Visible = false end
+        if State.ui.taskFill then State.ui.taskFill.Size = UDim2.new(0, 0, 1, 0) end
+    end
+end
+
+UI.show_page = function(name)
+    local pages = State.ui and State.ui.pages
+    if not pages or not pages[name] then return end
+    if State.ui.editorPage then
+        pcall(function() State.ui.editorPage:Destroy() end)
+        State.ui.editorPage = nil
+    end
+    State.ui.editorGui = nil
+    for k, frame in pairs(pages) do
+        frame.Visible = (k == name)
+    end
+    State.ui.currentPage = name
+    State.ui.lastPage = name
+    local meta = PAGE_META[name]
+    if meta then
+        set_ui_text(State.ui.pageTitle, meta[1])
+        set_ui_text(State.ui.pageSub, meta[2])
+    end
+    paint_nav()
+    if name == "Monitor" then
+        UI.refresh_monitor()
+    elseif name == "Rules" then
+        UI.update_counts()
+        UI.refresh_rules_list()
+    end
+end
 
 UI.add_log_line = function(entry)
     local pane = State.ui and State.ui.logPane
@@ -1796,7 +2716,7 @@ UI.add_log_line = function(entry)
         edit = THEME.editText,
     }
     local y = State.ui.logRowY
-    local l = label(pane, entry.text, UDim2.new(0, 6, 0, y), UDim2.new(1, -14, 0, 15), colors[entry.kind] or THEME.log, Enum.Font.Code, 12)
+    local l = label(pane, entry.text, UDim2.new(0, 8, 0, y), UDim2.new(1, -16, 0, 15), colors[entry.kind] or THEME.log, Enum.Font.Code, 12)
     l.Name = "LogLine"
     l.TextTruncate = Enum.TextTruncate.AtEnd
     State.ui.logRows[#State.ui.logRows + 1] = l
@@ -1806,13 +2726,13 @@ UI.add_log_line = function(entry)
         local old = table.remove(State.ui.logRows, 1)
         if old then old:Destroy() end
         for i, row in ipairs(State.ui.logRows) do
-            row.Position = UDim2.new(0, 6, 0, 2 + (i - 1) * 15)
+            row.Position = UDim2.new(0, 8, 0, 4 + (i - 1) * 15)
         end
-        State.ui.logRowY = 2 + #State.ui.logRows * 15
+        State.ui.logRowY = 4 + #State.ui.logRows * 15
     end
 
-    pane.CanvasSize = UDim2.new(0, 0, 0, State.ui.logRowY + 4)
-    local target = math.max(0, State.ui.logRowY + 4 - (State.ui.logPaneH or 226))
+    pane.CanvasSize = UDim2.new(0, 0, 0, State.ui.logRowY + 6)
+    local target = math.max(0, State.ui.logRowY + 6 - (State.ui.logPaneH or 200))
     task.defer(function()
         pcall(function() pane.CanvasPosition = Vector2.new(0, target) end)
     end)
@@ -1824,29 +2744,50 @@ UI.clear_log = function()
     State.ui.logRows = {}
     State.ui.logRowY = 4
     if State.ui.logPane then
-        State.ui.logPane.CanvasSize = UDim2.new(0, 0, 0, 4)
+        State.ui.logPane.CanvasSize = UDim2.new(0, 0, 0, 6)
     end
 end
 
 UI.update_counts = function()
-    local enabled = 0
+    local enabled, builtinOn, custom, totalHits = 0, 0, 0, 0
     for _, r in ipairs(State.rules) do
         if r.enabled then enabled = enabled + 1 end
+        if r.builtin then
+            if r.enabled then builtinOn = builtinOn + 1 end
+        else
+            custom = custom + 1
+        end
+        totalHits = totalHits + (tonumber(r.hits) or 0)
     end
+    local edits = 0
+    for _, e in ipairs(State.logs) do
+        if e.edited then edits = edits + 1 end
+    end
+
     if State.ui.rulesBtn then
-        State.ui.rulesBtn.Text = string.format("Modifies (%d)", enabled)
+        State.ui.rulesBtn.Text = string.format("Rules  (%d)", enabled)
+    end
+    set_ui_text(State.ui.statReq, tostring(#State.logs))
+    set_ui_text(State.ui.statEdits, tostring(edits))
+    set_ui_text(State.ui.statRules, tostring(enabled))
+    set_ui_text(State.ui.statHooks, tostring(#State.hooks))
+    if State.ui.topChipLabel then
+        State.ui.topChipLabel.Text = string.format("%d HOOKS  ·  %d RULES", #State.hooks, enabled)
+    end
+    if State.ui.topChipDot then
+        State.ui.topChipDot.BackgroundColor3 = #State.hooks > 0 and THEME.accent or THEME.red
+    end
+    if State.ui.rulesStat then
+        State.ui.rulesStat.Text = string.format("%d built-ins ON  ·  %d custom rule%s  ·  %d total hits",
+            builtinOn, custom, custom == 1 and "" or "s", totalHits)
     end
     if State.ui.footer then
-        State.ui.footer.Text = string.format(
-            "%s  |  v%s  |  F8 show/hide  |  hooks: %d  |  rules: %d on / %d total  |  logs: %d",
-            CREDIT, State.version, #State.hooks, enabled, #State.rules, #State.logs
-        )
+        State.ui.footer.Text = string.format("%s  ·  v%s", CREDIT, State.version)
     end
 end
 
 UI.request_monitor_refresh = function()
-    local sg = State.ui.monitorGui
-    if not sg or not sg.Enabled then return end
+    if State.ui.currentPage ~= "Monitor" or not State.ui.monitorList then return end
     if State.ui.monitorDirty then return end
     State.ui.monitorDirty = true
     task.defer(function()
@@ -1855,55 +2796,107 @@ UI.request_monitor_refresh = function()
     end)
 end
 
+local function status_palette(code)
+    code = tonumber(code) or 0
+    if code >= 200 and code < 300 then
+        return THEME.statusOK, THEME.accentInk
+    elseif code >= 300 and code < 400 then
+        return THEME.panel3, THEME.text
+    elseif code >= 400 and code < 500 then
+        return THEME.statusWarn, THEME.accentInk
+    end
+    return THEME.red, THEME.text
+end
+
 UI.refresh_monitor = function()
-    local list = State.ui.monitorList
-    if not list or not State.ui.monitorGui then return end
+    local list = State.ui and State.ui.monitorList
+    if not list then return end
     for _, ch in ipairs(list:GetChildren()) do ch:Destroy() end
 
-    local y = 0
-    local rowH = 46
+    local counts = {}
     for _, e in ipairs(State.logs) do
+        counts[e.url] = (counts[e.url] or 0) + 1
+    end
+
+    local y = 0
+    local rowH = 52
+    local editedCount = 0
+    for _, e in ipairs(State.logs) do
+        if e.edited then editedCount = editedCount + 1 end
         local row = Instance.new("Frame")
         row.Name = "Row_" .. tostring(e.id)
-        row.BackgroundColor3 = THEME.panel
+        row.BackgroundColor3 = e.edited and THEME.rowEdit or (e.suspicious and THEME.rowWarn or THEME.panel)
         row.BorderSizePixel = 0
         row.Position = UDim2.new(0, 0, 0, y)
-        row.Size = UDim2.new(1, -6, 0, rowH - 4)
+        row.Size = UDim2.new(1, -6, 0, rowH - 6)
         row.Parent = list
+
         local rc = Instance.new("UICorner")
-        rc.CornerRadius = UDim.new(0, 12)
+        rc.CornerRadius = UDim.new(0, 8)
         rc.Parent = row
         local rs = Instance.new("UIStroke")
-        rs.Color = THEME.stroke
+        rs.Color = e.edited and THEME.accent or (e.suspicious and THEME.orange or THEME.strokeSoft)
         rs.Thickness = 1
+        rs.Transparency = e.edited and 0.5 or 0.1
         rs.Parent = row
+
+        local sc, st = status_palette(e.status)
+        local statusBadge = label(row, tostring(e.status or 200), UDim2.new(0, 10, 0, 13), UDim2.new(0, 42, 0, 24), st, FONT_UI, 11, Enum.TextXAlignment.Center)
+        statusBadge.BackgroundTransparency = 0
+        statusBadge.BackgroundColor3 = sc
+        local sbc = Instance.new("UICorner")
+        sbc.CornerRadius = UDim.new(0, 6)
+        sbc.Parent = statusBadge
+
+        local methodBadge = label(row, tostring(e.method or "GET"), UDim2.new(0, 58, 0, 13), UDim2.new(0, 46, 0, 24), THEME.loadText, FONT_UI, 10, Enum.TextXAlignment.Center)
+        methodBadge.BackgroundTransparency = 0
+        methodBadge.BackgroundColor3 = THEME.chip
+        local mbc = Instance.new("UICorner")
+        mbc.CornerRadius = UDim.new(0, 6)
+        mbc.Parent = methodBadge
 
         local suffix, suffixColor
         if e.edited then
-            row.BackgroundColor3 = THEME.rowEdit
-            suffix = "[Edited] " .. RuleEngine.format_hits(e.hits)
+            suffix = "edited · " .. RuleEngine.format_hits(e.hits)
             suffixColor = THEME.editText
         elseif e.suspicious then
-            row.BackgroundColor3 = THEME.rowWarn
-            suffix = "[Key check? not modified] open Modify to add a rule"
+            suffix = "key check? · Modify to add a rule"
             suffixColor = THEME.orange
         else
-            suffix = "[Passed through]"
+            suffix = "passed through"
             suffixColor = THEME.muted
         end
 
-        local head = string.format("#%d  [%.2f]  %s  %s  ->  %d  (%dB)", e.id, e.time or 0, e.method or "GET", shorten(e.url or "", 96), e.status or 200, e.size or 0)
-        local l1 = label(row, head, UDim2.new(0, 10, 0, 3), UDim2.new(1, -86, 0, 18), THEME.text, Enum.Font.Code, 12)
+        local head = string.format("#%d  %s", e.id, shorten(e.url or "", 96))
+        local l1 = label(row, head, UDim2.new(0, 112, 0, 6), UDim2.new(1, -262, 0, 18), THEME.text, Enum.Font.Code, 12)
         l1.TextTruncate = Enum.TextTruncate.AtEnd
-        local l2 = label(row, suffix, UDim2.new(0, 10, 0, 21), UDim2.new(1, -86, 0, 16), suffixColor, FONT_BODY, 11)
+        local rep = counts[e.url] or 1
+        local meta = string.format("[%.2f]  %d B  ·  %s%s", e.time or 0, e.size or 0, suffix, rep > 1 and ("  ·  x" .. rep) or "")
+        local l2 = label(row, meta, UDim2.new(0, 112, 0, 26), UDim2.new(1, -262, 0, 16), suffixColor, FONT_BODY, 10)
         l2.TextTruncate = Enum.TextTruncate.AtEnd
-        button(row, "Modify", UDim2.new(1, -72, 0, 7), UDim2.new(0, 62, 0, 26), THEME.blue, function() UI.open_editor(e.id) end, { textSize = 12, radius = 5 })
 
+        local stateText = e.edited and "EDITED" or (e.suspicious and "CHECK?" or "RAW")
+        local stateColor = e.edited and THEME.purpleDark or (e.suspicious and THEME.statusWarn or THEME.chip)
+        local stateTextColor = e.edited and THEME.accent or (e.suspicious and THEME.yellow or THEME.muted)
+        local stateBadge = label(row, stateText, UDim2.new(1, -144, 0, 13), UDim2.new(0, 66, 0, 24), stateTextColor, FONT_UI, 10, Enum.TextXAlignment.Center)
+        stateBadge.BackgroundTransparency = 0
+        stateBadge.BackgroundColor3 = stateColor
+        local ebc = Instance.new("UICorner")
+        ebc.CornerRadius = UDim.new(0, 6)
+        ebc.Parent = stateBadge
+
+        button(row, "Modify", UDim2.new(1, -72, 0, 13), UDim2.new(0, 62, 0, 24), THEME.accent, function() UI.open_editor(e.id) end, { textSize = 11, radius = 7, name = "ModifyButton" })
         y = y + rowH
     end
-    list.CanvasSize = UDim2.new(0, 0, 0, y + 4)
+    list.CanvasSize = UDim2.new(0, 0, 0, y + 6)
     if #State.logs == 0 then
-        label(list, "No HTTP traffic captured yet.", UDim2.new(0, 10, 0, 10), UDim2.new(1, -20, 0, 20), THEME.muted, FONT_BODY, 13)
+        label(list, "No HTTP traffic captured yet. Traffic appears here as soon as a script makes a request.", UDim2.new(0, 6, 0, 14), UDim2.new(1, -12, 0, 20), THEME.muted, FONT_BODY, 12)
+    end
+    if State.ui.monitorStat then
+        local uniq = 0
+        for _ in pairs(counts) do uniq = uniq + 1 end
+        State.ui.monitorStat.Text = string.format("%d request%s  ·  %d edited  ·  %d unique URL%s",
+            #State.logs, #State.logs == 1 and "" or "s", editedCount, uniq, uniq == 1 and "" or "s")
     end
 end
 
@@ -1929,97 +2922,172 @@ UI.copy_all = function()
 end
 
 UI.open_monitor = function()
-    if State.ui.monitorGui then
-        State.ui.monitorGui.Enabled = true
-        focus_screen(State.ui.monitorGui)
-        UI.refresh_monitor()
-        return
-    end
-    local sg, win = new_screen("Monitor", UDim2.new(0, 30, 0, 450), UDim2.new(0, 740, 0, 370))
-    State.ui.monitorGui = sg
-
-    label(win, "Monitor HTTP", UDim2.new(0, 16, 0, 8), UDim2.new(0, 200, 0, 22), THEME.text, FONT_TITLE, 15)
-    button(win, "Modifies", UDim2.new(1, -244, 0, 7), UDim2.new(0, 76, 0, 24), THEME.purple, function() UI.open_rules() end, { textSize = 12, radius = 5 })
-    button(win, "Copy All", UDim2.new(1, -162, 0, 7), UDim2.new(0, 72, 0, 24), THEME.panel2, function() UI.copy_all() end, { textSize = 12, radius = 5 })
-    button(win, "Clear", UDim2.new(1, -84, 0, 7), UDim2.new(0, 46, 0, 24), THEME.blue, function()
-        local cleared = #State.logs
-        State.logs = {}
-        State.suspiciousSeen = {}
-        UI.refresh_monitor()
-        UI.update_counts()
-        log("Monitor cleared (" .. tostring(cleared) .. " entries)", "info")
-    end, { textSize = 12, radius = 5 })
-    button(win, "X", UDim2.new(1, -32, 0, 7), UDim2.new(0, 24, 0, 24), THEME.red, function()
-        destroy_screen("Monitor")
-        State.ui.monitorGui = nil
-        State.ui.monitorList = nil
-    end, { textSize = 12, radius = 5, textColor = Color3.new(1, 1, 1) })
-
-    local list = Instance.new("ScrollingFrame")
-    list.Name = "List"
-    list.BackgroundTransparency = 1
-    list.BorderSizePixel = 0
-    list.Position = UDim2.new(0, 10, 0, 38)
-    list.Size = UDim2.new(1, -20, 1, -48)
-    list.CanvasSize = UDim2.new(0, 0, 0, 0)
-    list.ScrollBarThickness = 4
-    list.ScrollBarImageColor3 = THEME.stroke
-    list.Parent = win
-    State.ui.monitorList = list
-
-    draggable(win, win)
+    if not State.ui or not State.ui.mainGui then return end
+    State.ui.mainGui.Enabled = true
+    State.ui.monitorGui = State.ui.mainGui
+    UI.show_page("Monitor")
     UI.refresh_monitor()
 end
 
 UI.open_editor = function(entryId, opts)
     opts = opts or {}
+    if not State.ui or not State.ui.mainGui or not State.ui.pageHost then return end
     local entry = find_log(entryId)
-    local original = ""
-    local header = "New rule"
-    if entry then
-        original = tostring(entry.original or entry.body or "")
-        header = string.format("#%d  %s %s  (%d, %dB)%s", entry.id, entry.method or "GET", shorten(entry.url or "", 70), entry.status or 200, entry.size or #original, entry.edited and "  [already edited]" or "")
+    local addMode = (entry == nil)
+    State.ui.mainGui.Enabled = true
+    if State.ui.currentPage ~= "Editor" then
+        State.ui.editorReturnPage = State.ui.currentPage or "Dashboard"
+    end
+    if State.ui.editorPage then
+        pcall(function() State.ui.editorPage:Destroy() end)
+        State.ui.editorPage = nil
+    end
+    for _, frame in pairs(State.ui.pages or {}) do frame.Visible = false end
+
+    local ep = Instance.new("Frame")
+    ep.Name = "EditorPage"
+    ep.BackgroundColor3 = THEME.bg
+    ep.BorderSizePixel = 0
+    ep.Position = UDim2.new(0, 0, 0, 0)
+    ep.Size = UDim2.new(1, 1, 1, 1)
+    ep.ZIndex = 6
+    ep.Parent = State.ui.pageHost
+    State.ui.editorPage = ep
+    State.ui.editorGui = State.ui.mainGui
+    State.ui.currentPage = "Editor"
+    paint_nav()
+
+    local function close_editor()
+        if State.ui.editorPage then
+            pcall(function() State.ui.editorPage:Destroy() end)
+            State.ui.editorPage = nil
+        end
+        State.ui.editorGui = nil
+        local back = State.ui.editorReturnPage or "Monitor"
+        State.ui.currentPage = back
+        UI.show_page(back)
     end
 
-    destroy_screen("Editor")
-    local sg, win = new_screen("Editor", UDim2.new(0, 240, 0, 90), UDim2.new(0, 700, 0, 474))
-    State.ui.editorGui = sg
+    if addMode then
+        set_ui_text(State.ui.pageTitle, "Add Rule")
+        set_ui_text(State.ui.pageSub, "Create a custom response rewrite without a captured request")
+        local patternMode = opts.patternMode or false
+        local patBtn
+        label(ep, "FIND  (literal text or Lua pattern)", UDim2.new(0, 24, 0, 20), UDim2.new(0, 420, 0, 14), THEME.accent, FONT_UI, 10)
+        local findBox = textbox(ep, "", UDim2.new(0, 24, 0, 38), UDim2.new(1, -48, 0, 86), 'e.g. "false"  or  "\\"ok\\"%s*:%s*false"', true, Enum.Font.Code)
+        label(ep, "REPLACE", UDim2.new(0, 24, 0, 138), UDim2.new(0, 220, 0, 14), THEME.accent, FONT_UI, 10)
+        local replBox = textbox(ep, "", UDim2.new(0, 24, 0, 156), UDim2.new(1, -48, 0, 58), "true", true, Enum.Font.Code)
+        patBtn = button(ep, patternMode and "Pattern: ON" or "Pattern: OFF", UDim2.new(0, 24, 0, 232), UDim2.new(0, 136, 0, 34), patternMode and THEME.purpleDark or THEME.panel2, function()
+            patternMode = not patternMode
+            patBtn.Text = patternMode and "Pattern: ON" or "Pattern: OFF"
+            set_button_color(patBtn, patternMode and THEME.purpleDark or THEME.panel2)
+        end, { textSize = 12, radius = 8 })
+        label(ep, "OFF = plain text   ·   ON = Lua pattern (replacement may use %1 captures)", UDim2.new(0, 172, 0, 242), UDim2.new(1, -420, 0, 16), THEME.muted, FONT_BODY, 10)
+        button(ep, "Cancel", UDim2.new(1, -244, 0, 232), UDim2.new(0, 96, 0, 34), THEME.panel2, close_editor, { textSize = 12, radius = 8 })
+        button(ep, "Save Rule", UDim2.new(1, -140, 0, 232), UDim2.new(0, 116, 0, 34), THEME.accent, function()
+            local findText, replText = findBox.Text, replBox.Text
+            if findText == "" then
+                log("Find is empty - nothing to save.", "warn")
+                return
+            end
+            local rule = {
+                id = "U" .. tostring(os.time()) .. tostring(math.random(100, 999)),
+                name = "#" .. tostring(next_user_rule_num()),
+                pattern = findText,
+                replacement = replText,
+                kind = patternMode and "pattern" or "literal",
+                enabled = true,
+                builtin = false,
+                hits = 0,
+            }
+            State.rules[#State.rules + 1] = rule
+            save_rules()
+            log('Rule ' .. rule.name .. ' added: "' .. shorten(findText, 70) .. '" -> "' .. shorten(replText, 70) .. '"', "ok")
+            UI.update_counts()
+            UI.refresh_rules_list()
+            close_editor()
+        end, { textSize = 12, radius = 8 })
+        return
+    end
 
-    label(win, entry and ("Modify HTTP #" .. tostring(entry.id)) or "Add Rule", UDim2.new(0, 16, 0, 8), UDim2.new(0, 300, 0, 22), THEME.text, FONT_TITLE, 15)
-    button(win, "Modifies", UDim2.new(1, -172, 0, 7), UDim2.new(0, 72, 0, 24), THEME.purple, function() UI.open_rules() end, { textSize = 12, radius = 5 })
-    button(win, "Copy", UDim2.new(1, -94, 0, 7), UDim2.new(0, 48, 0, 24), THEME.panel2, function()
-        local ok = pcall(function() setclipboard(original) end)
-        if ok then log("Response body copied to clipboard", "ok") else log("setclipboard is unavailable in this executor", "warn") end
-    end, { textSize = 12, radius = 5 })
-    button(win, "X", UDim2.new(1, -40, 0, 7), UDim2.new(0, 28, 0, 24), THEME.red, function()
-        destroy_screen("Editor")
-        State.ui.editorGui = nil
-    end, { textSize = 12, radius = 5, textColor = Color3.new(1, 1, 1) })
+    local original = tostring(entry.original or entry.body or "")
+    set_ui_text(State.ui.pageTitle, "Modify HTTP  #" .. tostring(entry.id))
+    set_ui_text(State.ui.pageSub, string.format("%s  ·  status %s  ·  %d B%s", tostring(entry.method or "GET"), tostring(entry.status or 200), entry.size or #original, entry.edited and "  ·  already edited" or ""))
 
-    local info = label(win, header, UDim2.new(0, 16, 0, 36), UDim2.new(1, -32, 0, 16), THEME.muted, Enum.Font.Code, 12)
-    info.TextTruncate = Enum.TextTruncate.AtEnd
+    local metaBox = make_card(ep, UDim2.new(0, 24, 0, 14), UDim2.new(1, -48, 0, 68), { name = "MetaCard", radius = 8 })
+    local urlLbl = label(metaBox, tostring(entry.method or "GET") .. "  " .. tostring(entry.url or ""), UDim2.new(0, 12, 0, 8), UDim2.new(1, -204, 0, 34), THEME.loadText, Enum.Font.Code, 11, Enum.TextXAlignment.Left, true)
+    urlLbl.TextYAlignment = Enum.TextYAlignment.Top
+    urlLbl.TextTruncate = Enum.TextTruncate.AtEnd
+    local copyUrlBtn
+    copyUrlBtn = button(metaBox, "Copy", UDim2.new(1, -60, 0, 8), UDim2.new(0, 48, 0, 24), THEME.panel2, function()
+        pcall(function() setclipboard(tostring(entry.url or "")) end)
+        local old = copyUrlBtn.Text
+        copyUrlBtn.Text = "Copied"
+        task.delay(0.9, function() if copyUrlBtn and copyUrlBtn.Parent then copyUrlBtn.Text = old end end)
+    end, { textSize = 10, radius = 6 })
+    local hitsTxt = type(entry.hits) == "table" and RuleEngine.format_hits(entry.hits) or ""
+    local metaLine = string.format("Status %s   ·   Size %d B   ·   %s%s", tostring(entry.status or 200), entry.size or #original,
+        #hitsTxt > 0 and ("hits: " .. hitsTxt) or "no rewrite hits", entry.suspicious and "   ·   suspected key check" or "")
+    label(metaBox, metaLine, UDim2.new(0, 12, 0, 46), UDim2.new(1, -24, 0, 14), entry.edited and THEME.editText or THEME.muted, FONT_BODY, 10)
 
-    local bodyBox = textbox(win, original:sub(1, 60000), UDim2.new(0, 14, 0, 58), UDim2.new(1, -28, 0, 302), "(response body)", true, Enum.Font.Code)
-    bodyBox.TextEditable = false
-    bodyBox.TextSize = 12
+    label(ep, "RESPONSE BODY", UDim2.new(0, 26, 0, 94), UDim2.new(0, 180, 0, 14), THEME.accent, FONT_UI, 10)
+    label(ep, "edit the text or use Find / Replace  ·  Save Rule stores it for future responses", UDim2.new(0, 160, 0, 94), UDim2.new(1, -190, 0, 14), THEME.dim, FONT_BODY, 10, Enum.TextXAlignment.Right)
+    local respViewer = create_text_viewer(ep, 24, 112, -48, 0, false, original, "Loading response body", 212)
+
+    label(ep, "REQUEST DATA", UDim2.new(0, 26, 0, 338), UDim2.new(0, 180, 0, 14), THEME.accent, FONT_UI, 10)
+    local reqParts = {}
+    if type(entry.reqBody) == "string" and #entry.reqBody > 0 then
+        reqParts[#reqParts + 1] = entry.reqBody
+    end
+    if type(entry.reqHeaders) == "table" then
+        local okh, htxt = pcall(function() return HttpService:JSONEncode(entry.reqHeaders) end)
+        if okh and type(htxt) == "string" then
+            reqParts[#reqParts + 1] = "-- request headers --\n" .. htxt
+        end
+    end
+    local reqDisplay = #reqParts > 0 and table.concat(reqParts, "\n") or "(no request body or headers captured)"
+    local reqViewer = create_text_viewer(ep, 24, 356, -48, 0, true, reqDisplay, "Loading request data", 92)
 
     local sFind, sRepl = RuleEngine.suggest(original)
     if #sFind > 1000 then sFind = sFind:sub(1, 1000) end
     if #sRepl > 1000 then sRepl = sRepl:sub(1, 1000) end
 
-    label(win, "Find:", UDim2.new(0, 16, 0, 379), UDim2.new(0, 40, 0, 16), THEME.muted, FONT_BODY, 12)
-    local findBox = textbox(win, sFind, UDim2.new(0, 58, 0, 372), UDim2.new(0, 246, 0, 30), "e.g. false", false, Enum.Font.Code)
-    label(win, "Replace:", UDim2.new(0, 312, 0, 379), UDim2.new(0, 58, 0, 16), THEME.muted, FONT_BODY, 12)
-    local replBox = textbox(win, sRepl, UDim2.new(0, 372, 0, 372), UDim2.new(0, 150, 0, 30), 'e.g. "full"', false, Enum.Font.Code)
+    label(ep, "Find:", UDim2.new(0, 26, 0, 467), UDim2.new(0, 40, 0, 14), THEME.muted, FONT_BODY, 11)
+    local findBox = textbox(ep, sFind, UDim2.new(0, 68, 0, 462), UDim2.new(0, 244, 0, 32), "e.g. false", false, Enum.Font.Code)
+    label(ep, "Replace:", UDim2.new(0, 326, 0, 467), UDim2.new(0, 56, 0, 14), THEME.muted, FONT_BODY, 11)
+    local replBox = textbox(ep, sRepl, UDim2.new(0, 386, 0, 462), UDim2.new(0, 212, 0, 32), "e.g. true", false, Enum.Font.Code)
 
     local patternMode = opts.patternMode or false
     local patBtn
+    patBtn = button(ep, patternMode and "Pattern: ON" or "Pattern: OFF", UDim2.new(0, 610, 0, 462), UDim2.new(0, 150, 0, 32), patternMode and THEME.purpleDark or THEME.panel2, function()
+        patternMode = not patternMode
+        patBtn.Text = patternMode and "Pattern: ON" or "Pattern: OFF"
+        set_button_color(patBtn, patternMode and THEME.purpleDark or THEME.panel2)
+    end, { textSize = 12, radius = 8 })
 
     local function save()
+        local bodyText = respViewer.getText()
         local findText = findBox.Text
         local replText = replBox.Text
+        if findText == "" and bodyText ~= original then
+            local i = 1
+            while i <= #original and i <= #bodyText and original:sub(i, i) == bodyText:sub(i, i) do i = i + 1 end
+            local j = 0
+            while j < #original - i + 1 and j < #bodyText - i + 1
+                and original:sub(#original - j, #original - j) == bodyText:sub(#bodyText - j, #bodyText - j) do
+                j = j + 1
+            end
+            local oldMid = original:sub(i, #original - j)
+            local newMid = bodyText:sub(i, #bodyText - j)
+            if oldMid ~= "" then
+                findText = oldMid
+                replText = newMid
+            end
+        end
         if findText == "" then
-            log("Find is empty - nothing to save.", "warn")
+            pcall(function() setclipboard(bodyText) end)
+            log("No replacement to save - response body copied to clipboard", "warn")
+            close_editor()
             return
         end
         local rule = {
@@ -2037,24 +3105,10 @@ UI.open_editor = function(entryId, opts)
         log('Rule ' .. rule.name .. ' added: "' .. shorten(findText, 70) .. '" -> "' .. shorten(replText, 70) .. '"', "ok")
         UI.update_counts()
         UI.refresh_rules_list()
-        destroy_screen("Editor")
-        State.ui.editorGui = nil
+        close_editor()
     end
 
-    button(win, "Save Rule", UDim2.new(0, 530, 0, 372), UDim2.new(0, 92, 0, 30), THEME.green, save, { textSize = 13 })
-    button(win, "Cancel", UDim2.new(0, 628, 0, 372), UDim2.new(0, 58, 0, 30), THEME.red, function()
-        destroy_screen("Editor")
-        State.ui.editorGui = nil
-    end, { textSize = 13 })
-
-    patBtn = button(win, patternMode and "Pattern: ON" or "Pattern: OFF", UDim2.new(0, 16, 0, 416), UDim2.new(0, 116, 0, 24), patternMode and THEME.purpleDark or THEME.panel2, function()
-        patternMode = not patternMode
-        patBtn.Text = patternMode and "Pattern: ON" or "Pattern: OFF"
-        set_button_color(patBtn, patternMode and THEME.purpleDark or THEME.panel2)
-    end, { textSize = 12 })
-    label(win, "OFF = literal find/replace. ON = Lua pattern (replacement may use %1 captures).", UDim2.new(0, 142, 0, 420), UDim2.new(0, 540, 0, 16), THEME.muted, FONT_BODY, 11)
-
-    button(win, "Auto-Fix", UDim2.new(0, 16, 0, 444), UDim2.new(0, 84, 0, 22), THEME.blue, function()
+    button(ep, "Auto-Fix", UDim2.new(0, 24, 0, 508), UDim2.new(0, 94, 0, 34), THEME.accent2, function()
         local f, r = RuleEngine.suggest(original)
         if #f > 1000 then f = f:sub(1, 1000) end
         if #r > 1000 then r = r:sub(1, 1000) end
@@ -2063,10 +3117,10 @@ UI.open_editor = function(entryId, opts)
         patternMode = false
         patBtn.Text = "Pattern: OFF"
         set_button_color(patBtn, THEME.panel2)
-    end, { textSize = 12 })
-    label(win, "Auto-Fix fills Find/Replace with the smart-heal edit for this response.", UDim2.new(0, 108, 0, 447), UDim2.new(0, 580, 0, 16), THEME.muted, FONT_BODY, 11)
-
-    draggable(win, win)
+    end, { textSize = 12, radius = 8 })
+    label(ep, "Pattern OFF = literal  ·  ON = Lua pattern (%1 allowed)   ·   Edit the body directly to infer a diff", UDim2.new(0, 128, 0, 517), UDim2.new(1, -384, 0, 16), THEME.muted, FONT_BODY, 10)
+    button(ep, "Cancel", UDim2.new(1, -244, 0, 508), UDim2.new(0, 96, 0, 34), THEME.panel2, close_editor, { textSize = 12, radius = 8 })
+    button(ep, "Save Rule", UDim2.new(1, -140, 0, 508), UDim2.new(0, 116, 0, 34), THEME.accent, save, { textSize = 12, radius = 8 })
 end
 
 UI.reset_builtins = function()
@@ -2101,146 +3155,112 @@ UI.refresh_rules_list = function()
     for _, ch in ipairs(list:GetChildren()) do ch:Destroy() end
 
     local y = 0
-    local rowH = 54
+    local rowH = 56
     for _, rule in ipairs(State.rules) do
         local row = Instance.new("Frame")
+        row.Name = "RuleRow"
         row.BackgroundColor3 = THEME.panel
         row.BorderSizePixel = 0
         row.Position = UDim2.new(0, 0, 0, y)
         row.Size = UDim2.new(1, -6, 0, rowH - 6)
         row.Parent = list
         local rc = Instance.new("UICorner")
-        rc.CornerRadius = UDim.new(0, 12)
+        rc.CornerRadius = UDim.new(0, 8)
         rc.Parent = row
         local rs = Instance.new("UIStroke")
-        rs.Color = THEME.stroke
+        rs.Color = rule.enabled and THEME.stroke or THEME.strokeSoft
         rs.Thickness = 1
+        rs.Transparency = rule.enabled and 0.05 or 0.4
         rs.Parent = row
 
-        local delW, editW, togW = 54, 46, 46
-        local xDel = 1
-        local xEdit = -(8 + delW + 6 + editW)
-        local xTog = -(8 + delW + 6 + editW + 6 + togW)
-        local textW = xTog - 10
+        local bar = Instance.new("Frame")
+        bar.BackgroundColor3 = rule.enabled and THEME.accent or THEME.dim
+        bar.BorderSizePixel = 0
+        bar.Position = UDim2.new(0, 5, 0, 9)
+        bar.Size = UDim2.new(0, 3, 0, rowH - 24)
+        bar.Parent = row
+        local barc = Instance.new("UICorner")
+        barc.CornerRadius = UDim.new(1, 0)
+        barc.Parent = bar
 
-        local prefix = rule.builtin and "[BUILTIN] " or "[USER]    "
-        local line1 = prefix .. tostring(rule.name) .. "   " .. tostring(rule.pattern) .. "  ->  " .. tostring(rule.replacement)
-        local l1 = label(row, line1, UDim2.new(0, 10, 0, 4), UDim2.new(1, textW, 0, 18), THEME.text, Enum.Font.Code, 12)
+        local tag = label(row, rule.builtin and "BUILT-IN" or "CUSTOM", UDim2.new(0, 15, 0, 8), UDim2.new(0, 62, 0, 16), rule.builtin and THEME.muted or THEME.accent, FONT_UI, 9, Enum.TextXAlignment.Center)
+        tag.BackgroundTransparency = 0
+        tag.BackgroundColor3 = THEME.chip
+        local tagc = Instance.new("UICorner")
+        tagc.CornerRadius = UDim.new(0, 4)
+        tagc.Parent = tag
+
+        local line1 = tostring(rule.name) .. "   " .. tostring(rule.pattern) .. "  ->  " .. tostring(rule.replacement)
+        local l1 = label(row, line1, UDim2.new(0, 84, 0, 5), UDim2.new(1, -270, 0, 18), rule.enabled and THEME.text or THEME.muted, Enum.Font.Code, 11)
         l1.TextTruncate = Enum.TextTruncate.AtEnd
 
-        local line2 = string.format("hits: %s   %s   mode: %s", tostring(rule.hits or 0), rule.enabled and "active" or "disabled", tostring(rule.kind))
-        label(row, line2, UDim2.new(0, 10, 0, 24), UDim2.new(1, textW, 0, 14), THEME.muted, FONT_BODY, 11)
+        local line2 = string.format("hits: %s   ·   %s   ·   mode: %s", tostring(rule.hits or 0), rule.enabled and "active" or "disabled", tostring(rule.kind))
+        label(row, line2, UDim2.new(0, 84, 0, 25), UDim2.new(1, -270, 0, 14), THEME.muted, FONT_BODY, 10)
 
-        local tog = button(row, rule.enabled and "ON" or "OFF", UDim2.new(xTog, 0, 0, 11), UDim2.new(0, togW, 0, 26), rule.enabled and THEME.green or THEME.panel2, nil, { textSize = 12, radius = 5 })
-        tog.MouseButton1Click:Connect(function()
-            rule.enabled = not rule.enabled
-            tog.Text = rule.enabled and "ON" or "OFF"
-            set_button_color(tog, rule.enabled and THEME.green or THEME.panel2)
-            save_rules()
-            UI.update_counts()
-        end)
-
-        button(row, "Edit", UDim2.new(xEdit, 0, 0, 11), UDim2.new(0, editW, 0, 26), THEME.blue, function()
-            UI.open_rule_form(rule)
-        end, { textSize = 12, radius = 5 })
-
-        button(row, "Delete", UDim2.new(xDel, 0, 0, 11), UDim2.new(0, delW, 0, 26), THEME.red, function()
-            for i, r in ipairs(State.rules) do
-                if r == rule then
-                    table.remove(State.rules, i)
-                    break
-                end
-            end
+        make_toggle(row, UDim2.new(1, -174, 0, 15), rule.enabled, function(newState)
+            rule.enabled = newState
             save_rules()
             UI.update_counts()
             UI.refresh_rules_list()
-            log("Rule deleted: " .. tostring(rule.name), "info")
-        end, { textSize = 12, radius = 5 })
+        end, { name = "RuleToggle" })
+
+        button(row, "Edit", UDim2.new(1, -122, 0, 14), UDim2.new(0, 48, 0, 26), THEME.panel2, function()
+            UI.open_rule_form(rule)
+        end, { textSize = 11, radius = 7 })
+        button(row, "Delete", UDim2.new(1, -68, 0, 14), UDim2.new(0, 60, 0, 26), THEME.red, function()
+            open_confirm_popup("Delete Rule", string.format("Delete %s (%s -> %s)?", tostring(rule.name), shorten(tostring(rule.pattern), 34), shorten(tostring(rule.replacement), 34)), function()
+                for i, r in ipairs(State.rules) do
+                    if r == rule then
+                        table.remove(State.rules, i)
+                        break
+                    end
+                end
+                save_rules()
+                UI.update_counts()
+                UI.refresh_rules_list()
+                log("Rule deleted: " .. tostring(rule.name), "info")
+            end)
+        end, { textSize = 11, radius = 7 })
 
         y = y + rowH
     end
-    list.CanvasSize = UDim2.new(0, 0, 0, y + 4)
+    list.CanvasSize = UDim2.new(0, 0, 0, y + 6)
     if #State.rules == 0 then
-        label(list, "No rules. Click Add Rule.", UDim2.new(0, 10, 0, 10), UDim2.new(1, -20, 0, 20), THEME.muted, FONT_BODY, 13)
+        label(list, "No rules. Click Add Rule.", UDim2.new(0, 8, 0, 14), UDim2.new(1, -16, 0, 20), THEME.muted, FONT_BODY, 12)
     end
 end
 
 UI.open_rules = function()
-    if State.ui.rulesGui then
-        focus_screen(State.ui.rulesGui)
-        UI.refresh_rules_list()
-        return
-    end
-    local sg, win = new_screen("Rules", UDim2.new(0, 320, 0, 70), UDim2.new(0, 720, 0, 524))
-    State.ui.rulesGui = sg
-
-    label(win, "Modifies", UDim2.new(0, 16, 0, 8), UDim2.new(0, 120, 0, 22), THEME.text, FONT_TITLE, 15)
-    button(win, "Add Rule", UDim2.new(1, -214, 0, 7), UDim2.new(0, 78, 0, 24), THEME.purple, function()
-        UI.open_editor(0, { add = true, patternMode = true })
-    end, { textSize = 12, radius = 5 })
-    button(win, "Reset Builtins", UDim2.new(1, -130, 0, 7), UDim2.new(0, 86, 0, 24), THEME.panel2, function()
-        UI.reset_builtins()
-    end, { textSize = 11, radius = 5 })
-    button(win, "X", UDim2.new(1, -38, 0, 7), UDim2.new(0, 26, 0, 24), THEME.red, function()
-        destroy_screen("Rules")
-        State.ui.rulesGui = nil
-        State.ui.rulesList = nil
-    end, { textSize = 12, radius = 5, textColor = Color3.new(1, 1, 1) })
-
-    local list = Instance.new("ScrollingFrame")
-    list.Name = "RuleList"
-    list.BackgroundTransparency = 1
-    list.BorderSizePixel = 0
-    list.Position = UDim2.new(0, 10, 0, 40)
-    list.Size = UDim2.new(1, -20, 0, 418)
-    list.CanvasSize = UDim2.new(0, 0, 0, 0)
-    list.ScrollBarThickness = 4
-    list.ScrollBarImageColor3 = THEME.stroke
-    list.Parent = win
-    State.ui.rulesList = list
-
-    local function settings_toggle(x, text, key)
-        local b = button(win, "", UDim2.new(0, x, 0, 474), UDim2.new(0, 220, 0, 28), THEME.panel2, nil, { textSize = 12 })
-        local function paint()
-            local on = State.settings[key]
-            b.Text = text .. ": " .. (on and "ON" or "OFF")
-            set_button_color(b, on and THEME.purpleDark or THEME.panel2)
-        end
-        b.MouseButton1Click:Connect(function()
-            State.settings[key] = not State.settings[key]
-            paint()
-            save_rules()
-        end)
-        paint()
-    end
-    settings_toggle(14, "Force 200 on edit", "force200")
-    settings_toggle(240, "Smart heal", "smart")
-    settings_toggle(466, "URL e= spoof", "spoofUrl")
-
-    draggable(win, win)
+    if not State.ui or not State.ui.mainGui then return end
+    State.ui.mainGui.Enabled = true
+    State.ui.rulesGui = State.ui.mainGui
+    UI.show_page("Rules")
+    UI.update_counts()
     UI.refresh_rules_list()
 end
 
 UI.open_rule_form = function(rule)
     destroy_screen("RuleForm")
     local isEdit = rule ~= nil
-    local sg, win = new_screen("RuleForm", UDim2.new(0, 380, 0, 170), UDim2.new(0, 520, 0, 320))
+    local W, H = 580, 372
+    local sg, win = new_screen("RuleForm", centered_pos(W, H), UDim2.new(0, W, 0, H))
     State.ui.ruleFormGui = sg
+    local hd = window_header(win, isEdit and ("Edit Rule  " .. tostring(rule.name)) or "Add Rule", {
+        subtitle = "Patterns can use Lua captures (%1) and run in rule-list order",
+        on_close = function()
+            destroy_screen("RuleForm")
+            State.ui.ruleFormGui = nil
+        end,
+    })
 
-    label(win, isEdit and ("Edit Rule  " .. tostring(rule.name)) or "Add Rule", UDim2.new(0, 16, 0, 8), UDim2.new(0, 360, 0, 22), THEME.text, FONT_TITLE, 15)
-    button(win, "X", UDim2.new(1, -38, 0, 7), UDim2.new(0, 26, 0, 24), THEME.red, function()
-        destroy_screen("RuleForm")
-        State.ui.ruleFormGui = nil
-    end, { textSize = 12, radius = 5, textColor = Color3.new(1, 1, 1) })
+    label(win, "NAME", UDim2.new(0, 16, 0, 62), UDim2.new(0, 120, 0, 12), THEME.accent, FONT_UI, 10)
+    local nameBox = textbox(win, isEdit and tostring(rule.name) or "", UDim2.new(0, 16, 0, 78), UDim2.new(1, -32, 0, 30), "blank = next #n", false, Enum.Font.Code)
 
-    label(win, "Name", UDim2.new(0, 16, 0, 42), UDim2.new(0, 80, 0, 14), THEME.muted, FONT_BODY, 11)
-    local nameBox = textbox(win, isEdit and tostring(rule.name) or "", UDim2.new(0, 16, 0, 58), UDim2.new(0, 488, 0, 28), "blank = next #n", false, Enum.Font.Code)
+    label(win, "FIND (literal text, or Lua pattern when Pattern is ON)", UDim2.new(0, 16, 0, 120), UDim2.new(0, 420, 0, 12), THEME.accent, FONT_UI, 10)
+    local findBox = textbox(win, isEdit and tostring(rule.pattern) or "", UDim2.new(0, 16, 0, 136), UDim2.new(1, -32, 0, 70), "false", true, Enum.Font.Code)
 
-    label(win, "Find (literal text, or Lua pattern when Pattern is ON)", UDim2.new(0, 16, 0, 94), UDim2.new(0, 430, 0, 14), THEME.muted, FONT_BODY, 11)
-    local findBox = textbox(win, isEdit and tostring(rule.pattern) or "", UDim2.new(0, 16, 0, 110), UDim2.new(0, 488, 0, 60), "false", true, Enum.Font.Code)
-
-    label(win, "Replace", UDim2.new(0, 16, 0, 178), UDim2.new(0, 80, 0, 14), THEME.muted, FONT_BODY, 11)
-    local replBox = textbox(win, isEdit and tostring(rule.replacement) or "", UDim2.new(0, 16, 0, 194), UDim2.new(0, 488, 0, 44), "true", true, Enum.Font.Code)
+    label(win, "REPLACE", UDim2.new(0, 16, 0, 218), UDim2.new(0, 120, 0, 12), THEME.accent, FONT_UI, 10)
+    local replBox = textbox(win, isEdit and tostring(rule.replacement) or "", UDim2.new(0, 16, 0, 234), UDim2.new(1, -32, 0, 52), "true", true, Enum.Font.Code)
 
     local patternMode
     if isEdit then
@@ -2249,14 +3269,13 @@ UI.open_rule_form = function(rule)
         patternMode = true
     end
     local patBtn
-
-    patBtn = button(win, patternMode and "Pattern: ON" or "Pattern: OFF", UDim2.new(0, 16, 0, 258), UDim2.new(0, 116, 0, 26), patternMode and THEME.purpleDark or THEME.panel2, function()
+    patBtn = button(win, patternMode and "Pattern: ON" or "Pattern: OFF", UDim2.new(0, 16, 0, 304), UDim2.new(0, 126, 0, 30), patternMode and THEME.purpleDark or THEME.panel2, function()
         patternMode = not patternMode
         patBtn.Text = patternMode and "Pattern: ON" or "Pattern: OFF"
         set_button_color(patBtn, patternMode and THEME.purpleDark or THEME.panel2)
-    end, { textSize = 12 })
+    end, { textSize = 12, radius = 8 })
 
-    button(win, "Save", UDim2.new(0, 330, 0, 258), UDim2.new(0, 82, 0, 26), THEME.green, function()
+    button(win, "Save", UDim2.new(1, -212, 0, 304), UDim2.new(0, 96, 0, 30), THEME.accent, function()
         local pattern = findBox.Text
         if pattern == "" then
             log("Rule pattern is empty.", "warn")
@@ -2290,37 +3309,129 @@ UI.open_rule_form = function(rule)
         UI.refresh_rules_list()
         destroy_screen("RuleForm")
         State.ui.ruleFormGui = nil
-    end, { textSize = 13 })
+    end, { textSize = 12, radius = 8 })
 
-    button(win, "Cancel", UDim2.new(0, 418, 0, 258), UDim2.new(0, 86, 0, 26), THEME.red, function()
+    button(win, "Cancel", UDim2.new(1, -108, 0, 304), UDim2.new(0, 90, 0, 30), THEME.panel2, function()
         destroy_screen("RuleForm")
         State.ui.ruleFormGui = nil
-    end, { textSize = 13 })
+    end, { textSize = 12, radius = 8 })
 
-    draggable(win, win)
+    draggable(win, hd.header)
 end
 
 UI.open_source = function(url, src)
-    destroy_screen("Source")
-    local sg, win = new_screen("Source", UDim2.new(0, 140, 0, 60), UDim2.new(0, 760, 0, 560))
-    State.ui.sourceGui = sg
+    if not State.ui or not State.ui.mainGui or not State.ui.sourceHost then return end
+    State.ui.mainGui.Enabled = true
+    State.ui.sourceGui = State.ui.mainGui
+    local host = State.ui.sourceHost
+    for _, ch in ipairs(host:GetChildren()) do ch:Destroy() end
 
-    local heading = label(win, "Source - " .. shorten(url, 90), UDim2.new(0, 16, 0, 8), UDim2.new(1, -130, 0, 22), THEME.text, FONT_TITLE, 14)
-    heading.TextTruncate = Enum.TextTruncate.AtEnd
-    local box
-    button(win, "Copy", UDim2.new(1, -100, 0, 7), UDim2.new(0, 48, 0, 24), THEME.panel2, function()
-        local ok = pcall(function() setclipboard(box.Text) end)
-        if ok then log("Source copied to clipboard", "ok") end
-    end, { textSize = 12, radius = 5 })
-    button(win, "X", UDim2.new(1, -46, 0, 7), UDim2.new(0, 32, 0, 24), THEME.red, function()
-        destroy_screen("Source")
-        State.ui.sourceGui = nil
-    end, { textSize = 12, radius = 5, textColor = Color3.new(1, 1, 1) })
+    local content = tostring(src or "")
+    State.ui.sourceContent = content
+    UI.show_page("Source")
+    set_ui_text(State.ui.pageTitle, "Source")
+    set_ui_text(State.ui.pageSub, shorten(tostring(url or ""), 110) .. "  ·  " .. tostring(#content) .. " chars")
+    set_ui_text(State.ui.sourceTitle, shorten(tostring(url or ""), 96))
+    set_ui_text(State.ui.sourceSub, string.format("read-only source viewer  ·  %d characters", #content))
 
-    box = textbox(win, tostring(src or ""):sub(1, 400000), UDim2.new(0, 12, 0, 40), UDim2.new(1, -24, 1, -52), "(source)", true, Enum.Font.Code)
-    box.TextEditable = false
-    box.TextSize = 12
-    draggable(win, win)
+    local viewer = create_text_viewer(host, 0, 0, 0, 0, true, content, false, nil)
+    State.ui.sourceViewer = viewer
+
+    local loading = Instance.new("Frame")
+    loading.Name = "SourceLoading"
+    loading.BackgroundColor3 = THEME.field
+    loading.BorderSizePixel = 0
+    loading.Position = UDim2.new(0, 0, 0, 0)
+    loading.Size = UDim2.new(1, 0, 1, 0)
+    loading.ZIndex = 5
+    loading.Parent = host
+    local lc = Instance.new("UICorner")
+    lc.CornerRadius = UDim.new(0, 10)
+    lc.Parent = loading
+    local ls = Instance.new("UIStroke")
+    ls.Color = THEME.stroke
+    ls.Thickness = 1
+    ls.Parent = loading
+
+    local lt = label(loading, "DECODING SOURCE", UDim2.new(0, 0, 0.5, -26), UDim2.new(1, 0, 0, 20), THEME.accent, FONT_UI, 11, Enum.TextXAlignment.Center)
+    local lsub = label(loading, tostring(#content) .. " characters", UDim2.new(0, 0, 0.5, -6), UDim2.new(1, 0, 0, 14), THEME.muted, FONT_BODY, 10, Enum.TextXAlignment.Center)
+    local track = Instance.new("Frame")
+    track.BackgroundColor3 = THEME.panel2
+    track.BorderSizePixel = 0
+    track.Position = UDim2.new(0.5, -120, 0.5, 18)
+    track.Size = UDim2.new(0, 240, 0, 6)
+    track.Parent = loading
+    local tc = Instance.new("UICorner")
+    tc.CornerRadius = UDim.new(0, 3)
+    tc.Parent = track
+    local fill = Instance.new("Frame")
+    fill.BackgroundColor3 = THEME.accent
+    fill.BorderSizePixel = 0
+    fill.Position = UDim2.new(0, 0, 0, 0)
+    fill.Size = UDim2.new(0.3, 0, 1, 0)
+    fill.Parent = track
+    local fc = Instance.new("UICorner")
+    fc.CornerRadius = UDim.new(0, 3)
+    fc.Parent = fill
+
+    if viewer.isLoaded() then
+        pcall(function() loading:Destroy() end)
+    else
+        task.spawn(function()
+            local t = 0
+            while State.ui.sourceViewer == viewer and not viewer.isLoaded() do
+                t = t + 0.14
+                local p = 0.5 + 0.45 * math.sin(t)
+                pcall(function()
+                    if fill and fill.Parent then fill.Size = UDim2.new(p, 0, 1, 0) end
+                    if lsub and lsub.Parent then lsub.Text = string.format("%d characters  ·  %s", #content, viewer.isLoaded() and "ready" or "loading...") end
+                end)
+                task.wait(0.05)
+            end
+            pcall(function() if loading and loading.Parent then loading:Destroy() end end)
+        end)
+    end
+end
+
+UI.unload = function()
+    if State.ui and State.ui.unloaded then return end
+    pcall(function() State.ui.unloaded = true end)
+    pcall(function() if State.teardown then State.teardown() end end)
+    pcall(function() Bot.disconnect() end)
+
+    for _, name in ipairs({ "Main", "Monitor", "Editor", "Rules", "RuleForm", "Source", "Error", "Confirm", "Loading" }) do
+        pcall(destroy_screen, name)
+    end
+    local parents = { HUI, CoreGui }
+    pcall(function()
+        local lp = game:GetService("Players").LocalPlayer
+        local pg = lp and lp:FindFirstChild("PlayerGui")
+        if pg then parents[#parents + 1] = pg end
+    end)
+    for _, parent in ipairs(parents) do
+        pcall(function()
+            for _, ch in ipairs(parent:GetChildren()) do
+                if type(ch.Name) == "string" and ch.Name:sub(1, 12) == "HttpModifier" then
+                    ch:Destroy()
+                end
+            end
+        end)
+    end
+
+    for _, tbl in ipairs({ GENV, ENV, _G }) do
+        if type(tbl) == "table" then
+            pcall(function()
+                if rawget(tbl, STATE_KEY) == State then rawset(tbl, STATE_KEY, nil) end
+            end)
+            pcall(function()
+                local hm = rawget(tbl, "HttpModifier")
+                if type(hm) == "table" and hm.State == State then rawset(tbl, "HttpModifier", nil) end
+            end)
+            pcall(function()
+                if rawget(tbl, "__HttpModifierBridge") == install_in_env then rawset(tbl, "__HttpModifierBridge", nil) end
+            end)
+        end
+    end
 end
 
 -- ===========================================================================
@@ -2665,14 +3776,13 @@ Bot.disconnect = function()
 end
 
 Bot.refresh_auto_btn = function()
-    local btn = State.ui and State.ui.autoBtn
-    if not btn then return end
-    if State.settings.autoClick then
-        btn.Text = "Auto-Crack: ON"
-        set_button_color(btn, THEME.green)
-    else
-        btn.Text = "Auto-Crack: OFF"
-        set_button_color(btn, THEME.panel2)
+    local sw = State.ui and State.ui.autoBtn
+    local on = State.settings.autoClick and true or false
+    if type(sw) == "table" and sw.set then sw.set(on) end
+    local lbl = State.ui and State.ui.autoStatus
+    if lbl then
+        lbl.Text = on and "ON" or "OFF"
+        lbl.TextColor3 = on and THEME.okText or THEME.muted
     end
 end
 
@@ -2809,25 +3919,54 @@ Bot.load_and_watch = function()
         log('No URL found in the Load box. Paste loadstring(game:HttpGet("https://..."))() or a bare URL.', "warn")
         return
     end
+    local function clear_task_later(secs)
+        if task.delay then
+            task.delay(secs or 2.2, function() pcall(function() UI.set_task("") end) end)
+        end
+    end
+    pcall(function() UI.set_task("QUEUED  ·  " .. shorten(url, 46), 0.08, THEME.accent2) end)
     task.spawn(function()
         log("Loading source: " .. shorten(url, 80), "load")
+        pcall(function() UI.set_task("FETCHING SOURCE  ·  " .. shorten(url, 46), 0.28, THEME.accent2) end)
         local src, err = fetch_url(url)
         if type(src) ~= "string" then
             log("Fetch failed: " .. tostring(err), "err")
+            pcall(function() UI.set_task("FETCH FAILED", 1, THEME.errText) end)
+            clear_task_later(2.5)
             return
         end
         log("Source length: " .. tostring(#src), "info")
+        pcall(function() UI.set_task("COMPILING TARGET  ·  " .. tostring(#src) .. " chars", 0.58, THEME.accent2) end)
         local loader, cerr = loadstring(BRIDGE_PRELUDE .. src, "@http_modifier_target")
         if type(loader) ~= "function" then
             log("Compile error: " .. shorten(tostring(cerr), 160), "err")
+            pcall(function() UI.set_task("COMPILE FAILED", 1, THEME.errText) end)
+            clear_task_later(2.5)
+            pcall(function() open_error_popup("Target Compile Error", tostring(cerr), tostring(cerr)) end)
             return
         end
         State.loadedOnce = true
         log("Executing target script ...", "load")
+        pcall(function() UI.set_task("RUNNING TARGET  ·  hooks live", 0.84, THEME.accent) end)
         task.spawn(function()
-            local ok, e = pcall(loader)
+            local ok, res = xpcall(loader, function(e)
+                local tb = ""
+                pcall(function()
+                    if debug and debug.traceback then tb = debug.traceback("", 2) or "" end
+                end)
+                return { msg = tostring(e), tb = tb }
+            end)
             if not ok then
-                log("Target error: " .. shorten(tostring(e), 160), "err")
+                local msg = type(res) == "table" and res.msg or tostring(res)
+                local tb = type(res) == "table" and res.tb or ""
+                log("Target error: " .. shorten(msg, 160), "err")
+                pcall(function() UI.set_task("TARGET ERROR", 1, THEME.errText) end)
+                clear_task_later(3)
+                State.lastError = { title = "Target Runtime Error", message = msg, traceback = tb }
+                pcall(function() open_error_popup("Target Runtime Error", msg, tb ~= "" and tb or msg) end)
+            else
+                pcall(function() UI.set_task("TARGET RUNNING", 1, THEME.accent) end)
+                clear_task_later(1.8)
             end
         end)
         if State.settings.autoClick then
@@ -2844,14 +3983,19 @@ Bot.view_source = function()
         log("No URL found in the Load box.", "warn")
         return
     end
+    pcall(function() UI.set_task("FETCHING SOURCE  ·  " .. shorten(url, 46), 0.3, THEME.accent2) end)
     task.spawn(function()
         local src, err = fetch_url(url)
         if type(src) ~= "string" then
             log("Fetch failed: " .. tostring(err), "err")
+            pcall(function() UI.set_task("SOURCE FETCH FAILED", 1, THEME.errText) end)
+            if task.delay then task.delay(2.5, function() pcall(function() UI.set_task("") end) end) end
             return
         end
         log("Source fetched: " .. tostring(#src) .. " bytes", "info")
-        UI.open_source(url, src)
+        pcall(function() UI.open_source(url, src) end)
+        pcall(function() UI.set_task("SOURCE READY  ·  " .. tostring(#src) .. " chars", 1, THEME.accent) end)
+        if task.delay then task.delay(1.6, function() pcall(function() UI.set_task("") end) end) end
     end)
 end
 
@@ -2860,124 +4004,346 @@ end
 -- ===========================================================================
 
 local function build_main()
-    -- v2.0 layout: 660x432, logo chip header, labeled loader field, pill toolbar,
-    -- mint-framed console card.
-    local sg, win = new_screen("Main", UDim2.new(0, 36, 0, 44), UDim2.new(0, 660, 0, 432))
+    -- v4.0 single-window app: flat carbon/lime shell with a left nav rail
+    -- (Dashboard / HTTP Monitor / Rules / Source) and page-based content.
+    local W, H = 980, 640
+    local sg, win = new_screen("Main", centered_pos(W, H), UDim2.new(0, W, 0, H))
     State.ui.mainGui = sg
     State.ui.mainWin = win
 
-    -- logo chip (mint -> sky gradient circle with K)
+    --------------------------------------------------------------------------
+    -- SIDEBAR
+    --------------------------------------------------------------------------
+    local sidebar = Instance.new("Frame")
+    sidebar.Name = "Sidebar"
+    sidebar.BackgroundColor3 = THEME.sidebar
+    sidebar.BorderSizePixel = 0
+    sidebar.Position = UDim2.new(0, 0, 0, 0)
+    sidebar.Size = UDim2.new(0, 196, 0, H)
+    sidebar.Parent = win
+
+    local sline = Instance.new("Frame")
+    sline.BackgroundColor3 = THEME.strokeSoft
+    sline.BorderSizePixel = 0
+    sline.Position = UDim2.new(0, 195, 0, 0)
+    sline.Size = UDim2.new(0, 1, 0, H)
+    sline.Parent = win
+
     local logo = Instance.new("Frame")
     logo.Name = "Logo"
     logo.BackgroundColor3 = THEME.accent
     logo.BorderSizePixel = 0
-    logo.Position = UDim2.new(0, 16, 0, 12)
-    logo.Size = UDim2.new(0, 30, 0, 30)
-    logo.Parent = win
-    local lc = Instance.new("UICorner")
-    lc.CornerRadius = UDim.new(0, 15)
-    lc.Parent = logo
-    local lg = Instance.new("UIGradient")
-    lg.Rotation = 45
-    lg.Color = ColorSequence.new(THEME.accent, THEME.accent2)
-    lg.Parent = logo
-    local logoText = label(logo, "K", UDim2.new(0, 0, 0, 0), UDim2.new(1, 0, 1, 0), Color3.fromRGB(10, 22, 26), FONT_TITLE, 17, Enum.TextXAlignment.Center)
-    logoText.ZIndex = 2
-
-    label(win, "HTTP Key Cracker", UDim2.new(0, 56, 0, 10), UDim2.new(0, 170, 0, 22), THEME.text, FONT_TITLE, 18)
-    label(win, "v" .. State.version, UDim2.new(0, 56, 0, 28), UDim2.new(0, 120, 0, 14), THEME.muted, FONT_BODY, 11)
-
-    local creditLbl = label(win, CREDIT, UDim2.new(1, -290, 0, 18), UDim2.new(0, 240, 0, 18), THEME.accent, FONT_UI, 12, Enum.TextXAlignment.Right)
-    creditLbl.Name = "CreditLabel"
-    button(win, "x", UDim2.new(1, -40, 0, 12), UDim2.new(0, 26, 0, 26), THEME.panel2, function()
-        sg.Enabled = false
-    end, { textSize = 13, textColor = THEME.muted })
-
-    -- loader field with small caption
-    local loadGroup = Instance.new("Frame")
-    loadGroup.Name = "LoaderCard"
-    loadGroup.BackgroundColor3 = THEME.panel
-    loadGroup.BorderSizePixel = 0
-    loadGroup.Position = UDim2.new(0, 14, 0, 54)
-    loadGroup.Size = UDim2.new(1, -28, 0, 72)
-    loadGroup.Parent = win
+    logo.Position = UDim2.new(0, 16, 0, 16)
+    logo.Size = UDim2.new(0, 34, 0, 34)
+    logo.Parent = sidebar
     local lgc = Instance.new("UICorner")
-    lgc.CornerRadius = UDim.new(0, 14)
-    lgc.Parent = loadGroup
-    local lgs = Instance.new("UIStroke")
-    lgs.Color = THEME.stroke
-    lgs.Thickness = 1
-    lgs.Parent = loadGroup
-    label(loadGroup, "LOADER / TARGET URL", UDim2.new(0, 12, 0, 5), UDim2.new(0, 260, 0, 14), THEME.accent, FONT_UI, 10)
-    local loadBox = textbox(loadGroup, "", UDim2.new(0, 8, 0, 21), UDim2.new(1, -16, 0, 44), 'loadstring(game:HttpGet("https://..."))()  -  paste loader or URL', true, Enum.Font.Code)
-    loadBox.TextSize = 12
-    State.ui.loadBox = loadBox
+    lgc.CornerRadius = UDim.new(0, 8)
+    lgc.Parent = logo
+    local lt = label(logo, "K", UDim2.new(0, 0, 0, 0), UDim2.new(1, 0, 1, 0), THEME.accentInk, FONT_TITLE, 18, Enum.TextXAlignment.Center)
+    lt.ZIndex = 2
 
-    -- pill toolbar
-    local bx = 14
-    local by, bh = 136, 30
-    button(win, "Load & Watch", UDim2.new(0, bx, 0, by), UDim2.new(0, 128, 0, bh), THEME.purple, function() Bot.load_and_watch() end, { name = "LoadWatchButton", textSize = 13 })
-    bx = bx + 128 + 8
-    button(win, "View Source", UDim2.new(0, bx, 0, by), UDim2.new(0, 104, 0, bh), THEME.blue, function() Bot.view_source() end, { name = "ViewSourceButton", textSize = 13 })
-    bx = bx + 104 + 8
-    button(win, "Monitor", UDim2.new(0, bx, 0, by), UDim2.new(0, 92, 0, bh), THEME.blue, function() UI.open_monitor() end, { name = "MonitorHttpButton", textSize = 13 })
-    bx = bx + 92 + 8
-    State.ui.rulesBtn = button(win, "Modifies (0)", UDim2.new(0, bx, 0, by), UDim2.new(0, 112, 0, bh), THEME.purpleDark, function() UI.open_rules() end, { name = "ModifiesButton", textSize = 13 })
-    bx = bx + 112 + 8
-    State.ui.autoBtn = button(win, "Auto-Crack: OFF", UDim2.new(0, bx, 0, by), UDim2.new(0, 152, 0, bh), THEME.panel2, function() Bot.toggle_auto() end, { name = "AutoCrackButton", textSize = 13 })
+    label(sidebar, "HTTP KEY", UDim2.new(0, 58, 0, 12), UDim2.new(0, 132, 0, 16), THEME.text, FONT_TITLE, 12)
+    label(sidebar, "CRACKER", UDim2.new(0, 58, 0, 27), UDim2.new(0, 132, 0, 16), THEME.accent, FONT_TITLE, 12)
+    label(sidebar, "v" .. State.version .. "  ·  CARBON", UDim2.new(0, 16, 0, 57), UDim2.new(0, 164, 0, 12), THEME.dim, FONT_BODY, 9)
+
+    label(sidebar, "WORKSPACE", UDim2.new(0, 18, 0, 82), UDim2.new(0, 140, 0, 12), THEME.dim, FONT_UI, 9)
+
+    local navButtons, navInd = {}, {}
+    local function nav_item(key, text, y, onclick)
+        local b = button(sidebar, "", UDim2.new(0, 12, 0, y), UDim2.new(0, 172, 0, 34), THEME.sidebar, onclick, {
+            textSize = 12, radius = 7, noStroke = true, textColor = THEME.muted,
+        })
+        b.Name = "Nav_" .. key
+        local lbl = label(b, text, UDim2.new(0, 18, 0, 0), UDim2.new(1, -26, 0, 34), THEME.muted, FONT_UI, 12)
+        lbl.Name = "NavLabel"
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.ZIndex = 2
+        local ind = Instance.new("Frame")
+        ind.BackgroundColor3 = THEME.accent
+        ind.BorderSizePixel = 0
+        ind.Position = UDim2.new(0, 2, 0, 7)
+        ind.Size = UDim2.new(0, 3, 0, 20)
+        ind.Visible = false
+        ind.ZIndex = 3
+        ind.Parent = b
+        local ic = Instance.new("UICorner")
+        ic.CornerRadius = UDim.new(1, 0)
+        ic.Parent = ind
+        navButtons[key] = b
+        navInd[key] = ind
+        return b
+    end
+    nav_item("Dashboard", "Dashboard", 98, function() UI.show_page("Dashboard") end)
+    nav_item("Monitor", "HTTP Monitor", 136, function() UI.open_monitor() end)
+    navButtons.Rules = nav_item("Rules", "Rules", 174, function() UI.open_rules() end)
+    nav_item("Source", "Source", 212, function() UI.show_page("Source") end)
+    State.ui.navButtons = navButtons
+    State.ui.navIndicators = navInd
+    State.ui.rulesBtn = navButtons.Rules
+
+    local sdiv = Instance.new("Frame")
+    sdiv.BackgroundColor3 = THEME.strokeSoft
+    sdiv.BorderSizePixel = 0
+    sdiv.Position = UDim2.new(0, 16, 0, 260)
+    sdiv.Size = UDim2.new(0, 164, 0, 1)
+    sdiv.Parent = sidebar
+
+    -- Auto-Crack card
+    local autoCard = make_card(sidebar, UDim2.new(0, 12, 0, 272), UDim2.new(0, 172, 0, 90), { name = "AutoCrackCard", radius = 8 })
+    label(autoCard, "AUTO-CRACK", UDim2.new(0, 12, 0, 10), UDim2.new(0, 100, 0, 14), THEME.accent, FONT_UI, 9)
+    State.ui.autoBtn = make_toggle(autoCard, UDim2.new(1, -52, 0, 8), false, function(newState)
+        if State.settings.autoClick ~= newState then Bot.toggle_auto() end
+    end, { name = "AutoCrackToggle", width = 42, height = 22 })
+    State.ui.autoStatus = label(autoCard, "OFF", UDim2.new(0, 12, 0, 28), UDim2.new(0, 100, 0, 22), THEME.muted, FONT_TITLE, 16)
+    local autoHint = label(autoCard, "Scans key panels and rotates candidate keys. Starts OFF every run.", UDim2.new(0, 12, 0, 52), UDim2.new(1, -24, 0, 30), THEME.muted, FONT_BODY, 9, Enum.TextXAlignment.Left, true)
+    autoHint.TextYAlignment = Enum.TextYAlignment.Top
     Bot.refresh_auto_btn()
 
-    -- console card
-    local logCard = Instance.new("Frame")
-    logCard.Name = "ConsoleCard"
-    logCard.BackgroundColor3 = THEME.panel
-    logCard.BorderSizePixel = 0
-    logCard.Position = UDim2.new(0, 14, 0, 176)
-    logCard.Size = UDim2.new(1, -28, 0, 210)
-    logCard.Parent = win
-    local cc = Instance.new("UICorner")
-    cc.CornerRadius = UDim.new(0, 14)
-    cc.Parent = logCard
-    local cs = Instance.new("UIStroke")
-    cs.Color = THEME.stroke
-    cs.Thickness = 1
-    cs.Parent = logCard
+    -- session stats
+    label(sidebar, "SESSION", UDim2.new(0, 18, 0, 376), UDim2.new(0, 140, 0, 12), THEME.dim, FONT_UI, 9)
+    local function stat_row(y, title)
+        label(sidebar, title, UDim2.new(0, 18, 0, y), UDim2.new(0, 100, 0, 18), THEME.muted, FONT_UI, 9)
+        return label(sidebar, "0", UDim2.new(0, 104, 0, y), UDim2.new(0, 74, 0, 18), THEME.text, FONT_UI, 11, Enum.TextXAlignment.Right)
+    end
+    State.ui.statReq = stat_row(394, "REQUESTS")
+    State.ui.statEdits = stat_row(416, "EDITED")
+    State.ui.statRules = stat_row(438, "RULES ON")
+    State.ui.statHooks = stat_row(460, "HOOKS")
 
-    local consoleDot = Instance.new("Frame")
-    consoleDot.BackgroundColor3 = THEME.accent
-    consoleDot.BorderSizePixel = 0
-    consoleDot.Position = UDim2.new(0, 12, 0, 9)
-    consoleDot.Size = UDim2.new(0, 7, 0, 7)
-    consoleDot.Parent = logCard
+    -- tip card
+    local tipCard = make_card(sidebar, UDim2.new(0, 12, 0, 490), UDim2.new(0, 172, 0, 52), { name = "TipCard", radius = 8 })
+    label(tipCard, "TIP", UDim2.new(0, 10, 0, 6), UDim2.new(0, 80, 0, 12), THEME.accent2, FONT_UI, 8)
+    local tipTxt = label(tipCard, "Paste a loader, hit Load & Watch, then watch HTTP Monitor.", UDim2.new(0, 10, 0, 20), UDim2.new(1, -20, 0, 26), THEME.muted, FONT_BODY, 9, Enum.TextXAlignment.Left, true)
+    tipTxt.TextYAlignment = Enum.TextYAlignment.Top
+
+    State.ui.footer = label(sidebar, CREDIT, UDim2.new(0, 16, 0, 554), UDim2.new(0, 164, 0, 14), THEME.accent, FONT_UI, 9)
+    label(sidebar, "F8  show / hide window", UDim2.new(0, 16, 0, 570), UDim2.new(0, 164, 0, 12), THEME.dim, FONT_BODY, 9)
+
+    button(sidebar, "UNLOAD TOOL", UDim2.new(0, 12, 0, 592), UDim2.new(0, 172, 0, 30), THEME.panel2, function()
+        open_confirm_popup("Unload HTTP Key Cracker",
+            "Remove all HTTP hooks, Auto-Crack and every Http Modifier window until you execute the script again?",
+            function() UI.unload() end)
+    end, { textSize = 11, radius = 7, name = "UnloadButton", textColor = THEME.errText })
+
+    --------------------------------------------------------------------------
+    -- MAIN AREA (top bar + page host)
+    --------------------------------------------------------------------------
+    local main = Instance.new("Frame")
+    main.Name = "MainArea"
+    main.BackgroundTransparency = 1
+    main.Position = UDim2.new(0, 196, 0, 0)
+    main.Size = UDim2.new(1, -196, 1, 0)
+    main.Parent = win
+
+    local topbar = Instance.new("Frame")
+    topbar.Name = "TopBar"
+    topbar.BackgroundTransparency = 1
+    topbar.Position = UDim2.new(0, 0, 0, 0)
+    topbar.Size = UDim2.new(1, 0, 0, 68)
+    topbar.Parent = main
+
+    State.ui.pageTitle = label(topbar, "Dashboard", UDim2.new(0, 24, 0, 10), UDim2.new(0, 480, 0, 26), THEME.text, FONT_TITLE, 20)
+    State.ui.pageSub = label(topbar, "", UDim2.new(0, 24, 0, 38), UDim2.new(0, 500, 0, 16), THEME.muted, FONT_BODY, 11)
+
+    local chip = make_card(topbar, UDim2.new(1, -208, 0, 13), UDim2.new(0, 184, 0, 28), { name = "StatusChip", radius = 8, color = THEME.panel })
+    State.ui.topChipDot = Instance.new("Frame")
+    State.ui.topChipDot.BackgroundColor3 = THEME.accent
+    State.ui.topChipDot.BorderSizePixel = 0
+    State.ui.topChipDot.Position = UDim2.new(0, 12, 0, 11)
+    State.ui.topChipDot.Size = UDim2.new(0, 6, 0, 6)
+    State.ui.topChipDot.Parent = chip
+    local tcdc = Instance.new("UICorner")
+    tcdc.CornerRadius = UDim.new(1, 0)
+    tcdc.Parent = State.ui.topChipDot
+    State.ui.topChipLabel = label(chip, "0 HOOKS  ·  0 RULES", UDim2.new(0, 26, 0, 0), UDim2.new(1, -36, 0, 28), THEME.muted, FONT_UI, 9)
+
+    State.ui.taskLabel = label(topbar, "", UDim2.new(1, -208, 0, 43), UDim2.new(0, 184, 0, 14), THEME.accent2, FONT_BODY, 9, Enum.TextXAlignment.Right)
+
+    local tline = Instance.new("Frame")
+    tline.BackgroundColor3 = THEME.strokeSoft
+    tline.BorderSizePixel = 0
+    tline.Position = UDim2.new(0, 24, 0, 67)
+    tline.Size = UDim2.new(1, -48, 0, 1)
+    tline.Parent = topbar
+
+    State.ui.taskTrack = Instance.new("Frame")
+    State.ui.taskTrack.BackgroundColor3 = THEME.panel2
+    State.ui.taskTrack.BorderSizePixel = 0
+    State.ui.taskTrack.Position = UDim2.new(0, 24, 0, 66)
+    State.ui.taskTrack.Size = UDim2.new(1, -48, 0, 2)
+    State.ui.taskTrack.Visible = false
+    State.ui.taskTrack.Parent = topbar
+    State.ui.taskFill = Instance.new("Frame")
+    State.ui.taskFill.BackgroundColor3 = THEME.accent2
+    State.ui.taskFill.BorderSizePixel = 0
+    State.ui.taskFill.Position = UDim2.new(0, 0, 0, 0)
+    State.ui.taskFill.Size = UDim2.new(0, 0, 1, 0)
+    State.ui.taskFill.Parent = State.ui.taskTrack
+
+    local pageHost = Instance.new("Frame")
+    pageHost.Name = "PageHost"
+    pageHost.BackgroundTransparency = 1
+    pageHost.ClipsDescendants = true
+    pageHost.Position = UDim2.new(0, 0, 0, 68)
+    pageHost.Size = UDim2.new(1, 0, 1, -68)
+    pageHost.Parent = main
+    State.ui.pageHost = pageHost
+
+    local pages = {}
+    State.ui.pages = pages
+    local function new_page(name)
+        local p = Instance.new("Frame")
+        p.Name = name .. "Page"
+        p.BackgroundTransparency = 1
+        p.BorderSizePixel = 0
+        p.Position = UDim2.new(0, 0, 0, 0)
+        p.Size = UDim2.new(1, 1, 1, 1)
+        p.Parent = pageHost
+        pages[name] = p
+        return p
+    end
+
+    --------------------------------------------------------------------------
+    -- DASHBOARD PAGE
+    --------------------------------------------------------------------------
+    local dashPage = new_page("Dashboard")
+    local loaderCard = make_card(dashPage, UDim2.new(0, 24, 0, 16), UDim2.new(1, -48, 0, 170), { name = "LoaderCard" })
+    label(loaderCard, "LOAD TARGET", UDim2.new(0, 16, 0, 13), UDim2.new(0, 160, 0, 14), THEME.accent, FONT_UI, 10)
+    local loadBox = textbox(loaderCard, "", UDim2.new(0, 14, 0, 34), UDim2.new(1, -28, 0, 76), 'loadstring(game:HttpGet("https://..."))()   or just paste a raw URL', true, Enum.Font.Code)
+    loadBox.TextSize = 12
+    State.ui.loadBox = loadBox
+    button(loaderCard, "Load & Watch", UDim2.new(0, 14, 0, 120), UDim2.new(0, 166, 0, 36), THEME.accent, function() Bot.load_and_watch() end, { name = "LoadWatchButton", textSize = 13 })
+    button(loaderCard, "View Source", UDim2.new(0, 190, 0, 120), UDim2.new(0, 118, 0, 36), THEME.panel2, function() Bot.view_source() end, { name = "ViewSourceButton", textSize = 12, textColor = THEME.loadText })
+    label(loaderCard, "Fetches, compiles and runs the target while hooks are live.", UDim2.new(0, 322, 0, 130), UDim2.new(1, -338, 0, 16), THEME.dim, FONT_BODY, 10)
+
+    local consoleCard = make_card(dashPage, UDim2.new(0, 24, 0, 198), UDim2.new(1, -48, 0, 350), { name = "ConsoleCard" })
+    local cdot = Instance.new("Frame")
+    cdot.BackgroundColor3 = THEME.accent
+    cdot.BorderSizePixel = 0
+    cdot.Position = UDim2.new(0, 16, 0, 13)
+    cdot.Size = UDim2.new(0, 7, 0, 7)
+    cdot.Parent = consoleCard
     local cdc = Instance.new("UICorner")
-    cdc.CornerRadius = UDim.new(0, 4)
-    cdc.Parent = consoleDot
-    label(logCard, "CONSOLE", UDim2.new(0, 25, 0, 5), UDim2.new(0, 120, 0, 15), THEME.muted, FONT_UI, 10)
+    cdc.CornerRadius = UDim.new(1, 0)
+    cdc.Parent = cdot
+    label(consoleCard, "LIVE CONSOLE", UDim2.new(0, 30, 0, 8), UDim2.new(0, 160, 0, 16), THEME.accent, FONT_UI, 10)
+    button(consoleCard, "Clear", UDim2.new(1, -58, 0, 6), UDim2.new(0, 44, 0, 22), THEME.panel2, function()
+        UI.clear_log()
+    end, { name = "LogClearButton", textSize = 10, radius = 6 })
 
     local logFrame = Instance.new("ScrollingFrame")
     logFrame.Name = "LogPane"
     logFrame.BackgroundTransparency = 1
     logFrame.BorderSizePixel = 0
-    logFrame.Position = UDim2.new(0, 4, 0, 24)
-    logFrame.Size = UDim2.new(1, -8, 1, -28)
+    logFrame.Position = UDim2.new(0, 6, 0, 36)
+    logFrame.Size = UDim2.new(1, -12, 1, -44)
     logFrame.CanvasSize = UDim2.new(0, 0, 0, 26)
-    logFrame.ScrollBarThickness = 3
+    logFrame.ScrollBarThickness = 4
     logFrame.ScrollBarImageColor3 = THEME.stroke
-    logFrame.Parent = logCard
-    State.ui.logPaneH = 182
-
-    local clearBtn = button(logCard, "Clear", UDim2.new(1, -56, 0, 5), UDim2.new(0, 46, 0, 18), THEME.panel2, function()
-        UI.clear_log()
-    end, { name = "LogClearButton", textSize = 10, radius = 4 })
-    clearBtn.ZIndex = 2
-
+    logFrame.Parent = consoleCard
     State.ui.logPane = logFrame
     State.ui.logRows = {}
     State.ui.logRowY = 4
+    State.ui.logPaneH = 300
 
-    State.ui.footer = label(win, "", UDim2.new(0, 18, 0, 400), UDim2.new(1, -36, 0, 16), THEME.muted, FONT_BODY, 11)
+    --------------------------------------------------------------------------
+    -- MONITOR PAGE
+    --------------------------------------------------------------------------
+    local monPage = new_page("Monitor")
+    State.ui.monitorStat = label(monPage, "", UDim2.new(0, 26, 0, 18), UDim2.new(0, 380, 0, 20), THEME.muted, FONT_BODY, 11)
+    button(monPage, "Clear", UDim2.new(1, -86, 0, 14), UDim2.new(0, 56, 0, 30), THEME.panel2, function()
+        local cleared = #State.logs
+        State.logs = {}
+        State.suspiciousSeen = {}
+        UI.refresh_monitor()
+        UI.update_counts()
+        log("Monitor cleared (" .. tostring(cleared) .. " entries)", "info")
+    end, { textSize = 11, radius = 7 })
+    button(monPage, "Copy All", UDim2.new(1, -172, 0, 14), UDim2.new(0, 78, 0, 30), THEME.panel2, function() UI.copy_all() end, { textSize = 11, radius = 7 })
+    button(monPage, "Rules", UDim2.new(1, -250, 0, 14), UDim2.new(0, 70, 0, 30), THEME.accent, function() UI.open_rules() end, { textSize = 11, radius = 7 })
 
-    draggable(win, win)
+    local monitorList = Instance.new("ScrollingFrame")
+    monitorList.Name = "List"
+    monitorList.BackgroundTransparency = 1
+    monitorList.BorderSizePixel = 0
+    monitorList.Position = UDim2.new(0, 24, 0, 54)
+    monitorList.Size = UDim2.new(1, -48, 1, -78)
+    monitorList.CanvasSize = UDim2.new(0, 0, 0, 0)
+    monitorList.ScrollBarThickness = 4
+    monitorList.ScrollBarImageColor3 = THEME.stroke
+    monitorList.Parent = monPage
+    State.ui.monitorList = monitorList
+
+    --------------------------------------------------------------------------
+    -- RULES PAGE
+    --------------------------------------------------------------------------
+    local rulPage = new_page("Rules")
+    local summary = make_card(rulPage, UDim2.new(0, 24, 0, 14), UDim2.new(1, -48, 0, 46), { name = "RulesSummary", radius = 8 })
+    State.ui.rulesStat = label(summary, "", UDim2.new(0, 14, 0, 0), UDim2.new(1, -340, 0, 46), THEME.log, FONT_BODY, 11)
+    button(summary, "Add Rule", UDim2.new(1, -206, 0, 8), UDim2.new(0, 86, 0, 30), THEME.accent, function()
+        UI.open_editor(0, { add = true, patternMode = true })
+    end, { textSize = 11, radius = 7 })
+    button(summary, "Reset Builtins", UDim2.new(1, -112, 0, 8), UDim2.new(0, 100, 0, 30), THEME.panel2, function()
+        open_confirm_popup("Reset Built-in Rules", "Restore all built-in rules to their default patterns and enabled state?", function()
+            UI.reset_builtins()
+        end)
+    end, { textSize = 10, radius = 7 })
+
+    local rulesList = Instance.new("ScrollingFrame")
+    rulesList.Name = "RuleList"
+    rulesList.BackgroundTransparency = 1
+    rulesList.BorderSizePixel = 0
+    rulesList.Position = UDim2.new(0, 24, 0, 72)
+    rulesList.Size = UDim2.new(1, -48, 0, 352)
+    rulesList.CanvasSize = UDim2.new(0, 0, 0, 0)
+    rulesList.ScrollBarThickness = 4
+    rulesList.ScrollBarImageColor3 = THEME.stroke
+    rulesList.Parent = rulPage
+    State.ui.rulesList = rulesList
+
+    local settingsCard = make_card(rulPage, UDim2.new(0, 24, 0, 438), UDim2.new(1, -48, 0, 110), { name = "SettingsCard", radius = 8 })
+    label(settingsCard, "PIPELINE SETTINGS", UDim2.new(0, 14, 0, 8), UDim2.new(0, 220, 0, 14), THEME.accent, FONT_UI, 9)
+
+    local function setting_item(x, title, desc, key)
+        label(settingsCard, title, UDim2.new(0, x, 0, 28), UDim2.new(0, 178, 0, 16), THEME.text, FONT_UI, 11)
+        local sub = label(settingsCard, desc, UDim2.new(0, x, 0, 46), UDim2.new(0, 178, 0, 34), THEME.muted, FONT_BODY, 9, Enum.TextXAlignment.Left, true)
+        sub.TextYAlignment = Enum.TextYAlignment.Top
+        local sw
+        sw = make_toggle(settingsCard, UDim2.new(0, x + 182, 0, 40), State.settings[key] ~= false, function(newState)
+            State.settings[key] = newState
+            sw.set(newState)
+            save_rules()
+        end, { name = "Setting_" .. key, width = 42, height = 22 })
+    end
+    setting_item(14, "Force 200 on edit", "Edited replies also get StatusCode 200 + Success.", "force200")
+    setting_item(254, "Smart heal", "Flip short failed JSON/plain key replies with no matching rule.", "smart")
+    setting_item(494, "URL e= spoof", "Rewrite ?e=Xeno to ?e=Real on outbound URLs.", "spoofUrl")
+
+    --------------------------------------------------------------------------
+    -- SOURCE PAGE
+    --------------------------------------------------------------------------
+    local srcPage = new_page("Source")
+    local srcHeader = make_card(srcPage, UDim2.new(0, 24, 0, 14), UDim2.new(1, -48, 0, 56), { name = "SourceHeader", radius = 8 })
+    State.ui.sourceTitle = label(srcHeader, "No source loaded", UDim2.new(0, 14, 0, 7), UDim2.new(1, -140, 0, 20), THEME.loadText, Enum.Font.Code, 12)
+    State.ui.sourceTitle.TextTruncate = Enum.TextTruncate.AtEnd
+    State.ui.sourceSub = label(srcHeader, "Use View Source on the Dashboard to inspect a target script.", UDim2.new(0, 14, 0, 29), UDim2.new(1, -140, 0, 16), THEME.muted, FONT_BODY, 10)
+    button(srcHeader, "Copy", UDim2.new(1, -74, 0, 14), UDim2.new(0, 56, 0, 28), THEME.panel2, function()
+        local viewer = State.ui.sourceViewer
+        local text = viewer and viewer.getText and viewer.getText() or State.ui.sourceContent or ""
+        local ok = pcall(function() setclipboard(text) end)
+        if ok then log("Source copied to clipboard", "ok") else log("setclipboard is unavailable in this executor", "warn") end
+    end, { textSize = 11, radius = 7 })
+
+    local sourceHost = Instance.new("Frame")
+    sourceHost.Name = "SourceHost"
+    sourceHost.BackgroundTransparency = 1
+    sourceHost.Position = UDim2.new(0, 24, 0, 82)
+    sourceHost.Size = UDim2.new(1, -48, 1, -106)
+    sourceHost.Parent = srcPage
+    State.ui.sourceHost = sourceHost
+
+    UI.show_page("Dashboard")
+    draggable(win, topbar)
 end
 
 -- ===========================================================================
@@ -3040,7 +4406,7 @@ load_rules()
 State.settings.autoClick = false
 State.bot.running = false
 
-for _, name in ipairs({ "Main", "Monitor", "Editor", "Rules", "RuleForm", "Source" }) do
+for _, name in ipairs({ "Main", "Monitor", "Editor", "Rules", "RuleForm", "Source", "Error", "Confirm", "Loading" }) do
     destroy_screen(name)
 end
 
